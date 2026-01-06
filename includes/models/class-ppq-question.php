@@ -1,0 +1,823 @@
+<?php
+/**
+ * Question model
+ *
+ * Represents a quiz question with versioning, categories, and metadata.
+ *
+ * @package PressPrimer_Quiz
+ * @subpackage Models
+ * @since 1.0.0
+ */
+
+// Prevent direct access
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+/**
+ * Question model class
+ *
+ * Handles CRUD operations for questions, including soft delete,
+ * revision management, and category/tag relationships.
+ *
+ * @since 1.0.0
+ */
+class PressPrimer_Quiz_Question extends PressPrimer_Quiz_Model {
+
+	/**
+	 * Question UUID
+	 *
+	 * @since 1.0.0
+	 * @var string
+	 */
+	public $uuid = '';
+
+	/**
+	 * Author user ID
+	 *
+	 * @since 1.0.0
+	 * @var int
+	 */
+	public $author_id = 0;
+
+	/**
+	 * Question type
+	 *
+	 * @since 1.0.0
+	 * @var string mc|ma|tf
+	 */
+	public $type = 'mc';
+
+	/**
+	 * Expected completion time in seconds
+	 *
+	 * @since 1.0.0
+	 * @var int|null
+	 */
+	public $expected_seconds = null;
+
+	/**
+	 * Author-assigned difficulty
+	 *
+	 * @since 1.0.0
+	 * @var string|null easy|medium|hard
+	 */
+	public $difficulty_author = null;
+
+	/**
+	 * Maximum points for this question
+	 *
+	 * @since 1.0.0
+	 * @var float
+	 */
+	public $max_points = 1.00;
+
+	/**
+	 * Question status
+	 *
+	 * @since 1.0.0
+	 * @var string draft|published|archived
+	 */
+	public $status = 'published';
+
+	/**
+	 * Current revision ID
+	 *
+	 * @since 1.0.0
+	 * @var int|null
+	 */
+	public $current_revision_id = null;
+
+	/**
+	 * Created timestamp
+	 *
+	 * @since 1.0.0
+	 * @var string
+	 */
+	public $created_at = '';
+
+	/**
+	 * Last updated timestamp
+	 *
+	 * @since 1.0.0
+	 * @var string
+	 */
+	public $updated_at = '';
+
+	/**
+	 * Soft delete timestamp
+	 *
+	 * @since 1.0.0
+	 * @var string|null
+	 */
+	public $deleted_at = null;
+
+	/**
+	 * Cached current revision
+	 *
+	 * @since 1.0.0
+	 * @var PressPrimer_Quiz_Question_Revision|null
+	 */
+	private $_current_revision = null;
+
+	/**
+	 * Cached categories
+	 *
+	 * @since 1.0.0
+	 * @var array|null
+	 */
+	private $_categories = null;
+
+	/**
+	 * Cached tags
+	 *
+	 * @since 1.0.0
+	 * @var array|null
+	 */
+	private $_tags = null;
+
+	/**
+	 * Get table name
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return string Table name without prefix.
+	 */
+	protected static function get_table_name() {
+		return 'ppq_questions';
+	}
+
+	/**
+	 * Get fillable fields
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return array Field names that can be mass-assigned.
+	 */
+	protected static function get_fillable_fields() {
+		return [
+			'uuid',
+			'author_id',
+			'type',
+			'expected_seconds',
+			'difficulty_author',
+			'max_points',
+			'status',
+			'current_revision_id',
+			'deleted_at',
+		];
+	}
+
+	/**
+	 * Get question by UUID
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $uuid Question UUID.
+	 * @return PressPrimer_Quiz_Question|null Question instance or null if not found.
+	 */
+	public static function get_by_uuid( $uuid ) {
+		global $wpdb;
+
+		$table = static::get_full_table_name();
+
+		$row = $wpdb->get_row(
+			$wpdb->prepare(
+				"SELECT * FROM {$table} WHERE uuid = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$uuid
+			)
+		);
+
+		return $row ? static::from_row( $row ) : null;
+	}
+
+	/**
+	 * Create new question
+	 *
+	 * Validates input and creates a new question record.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array $data Question data.
+	 * @return int|WP_Error Question ID on success, WP_Error on failure.
+	 */
+	public static function create( array $data ) {
+		// Validate required fields
+		$validation = self::validate_data( $data );
+		if ( is_wp_error( $validation ) ) {
+			return $validation;
+		}
+
+		// Generate UUID if not provided
+		if ( empty( $data['uuid'] ) ) {
+			$data['uuid'] = PressPrimer_Quiz_Helpers::generate_uuid();
+		}
+
+		// Set author to current user if not provided
+		if ( empty( $data['author_id'] ) ) {
+			$data['author_id'] = get_current_user_id();
+		}
+
+		// Set default status if not provided
+		if ( empty( $data['status'] ) ) {
+			$data['status'] = 'published';
+		}
+
+		// Call parent create
+		return parent::create( $data );
+	}
+
+	/**
+	 * Validate question data
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array $data Question data to validate.
+	 * @return true|WP_Error True on success, WP_Error on validation failure.
+	 */
+	protected static function validate_data( array $data ) {
+		// Validate type
+		if ( ! empty( $data['type'] ) && ! in_array( $data['type'], [ 'mc', 'ma', 'tf' ], true ) ) {
+			return new WP_Error(
+				'ppq_invalid_type',
+				__( 'Invalid question type. Must be mc, ma, or tf.', 'pressprimer-quiz' )
+			);
+		}
+
+		// Validate difficulty
+		if ( ! empty( $data['difficulty_author'] ) && ! in_array( $data['difficulty_author'], [ 'beginner', 'intermediate', 'advanced', 'expert' ], true ) ) {
+			return new WP_Error(
+				'ppq_invalid_difficulty',
+				__( 'Invalid difficulty. Must be beginner, intermediate, advanced, or expert.', 'pressprimer-quiz' )
+			);
+		}
+
+		// Validate status
+		if ( ! empty( $data['status'] ) && ! in_array( $data['status'], [ 'draft', 'published', 'archived' ], true ) ) {
+			return new WP_Error(
+				'ppq_invalid_status',
+				__( 'Invalid status. Must be draft, published, or archived.', 'pressprimer-quiz' )
+			);
+		}
+
+		// Validate expected_seconds
+		if ( ! empty( $data['expected_seconds'] ) ) {
+			$seconds = absint( $data['expected_seconds'] );
+			if ( $seconds < 1 || $seconds > 3600 ) {
+				return new WP_Error(
+					'ppq_invalid_time',
+					__( 'Expected time must be between 1 and 3600 seconds.', 'pressprimer-quiz' )
+				);
+			}
+		}
+
+		// Validate max_points
+		if ( isset( $data['max_points'] ) ) {
+			$points = floatval( $data['max_points'] );
+			if ( $points < 0.01 || $points > 1000.00 ) {
+				return new WP_Error(
+					'ppq_invalid_points',
+					__( 'Max points must be between 0.01 and 1000.00.', 'pressprimer-quiz' )
+				);
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Validate question content (stem and answers)
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param string $stem    Question stem/text.
+	 * @param array  $answers Answer options.
+	 * @param string $type    Question type (mc, ma, tf).
+	 * @return true|WP_Error True on success, WP_Error on validation failure.
+	 */
+	public static function validate_content( $stem, $answers, $type = 'mc' ) {
+		// Validate stem - must have at least 2 characters of actual content
+		$clean_stem = wp_strip_all_tags( $stem );
+		$clean_stem = trim( $clean_stem );
+		if ( strlen( $clean_stem ) < 2 ) {
+			return new WP_Error(
+				'ppq_empty_stem',
+				__( 'Question text is required and must contain at least 2 characters.', 'pressprimer-quiz' )
+			);
+		}
+
+		// Validate answers for multiple choice and multiple answer types
+		if ( in_array( $type, [ 'mc', 'ma' ], true ) ) {
+			if ( empty( $answers ) || ! is_array( $answers ) ) {
+				return new WP_Error(
+					'ppq_no_answers',
+					__( 'Answer options are required for this question type.', 'pressprimer-quiz' )
+				);
+			}
+
+			// Check that we have at least 2 answers with actual content
+			$valid_answers   = 0;
+			$correct_answers = 0;
+
+			foreach ( $answers as $answer ) {
+				$answer_text = isset( $answer['text'] ) ? wp_strip_all_tags( $answer['text'] ) : '';
+				$answer_text = trim( $answer_text );
+
+				if ( strlen( $answer_text ) >= 2 ) {
+					++$valid_answers;
+
+					// Check if this answer is marked as correct
+					$is_correct = isset( $answer['is_correct'] ) ? $answer['is_correct'] : ( isset( $answer['isCorrect'] ) ? $answer['isCorrect'] : false );
+					if ( $is_correct ) {
+						++$correct_answers;
+					}
+				}
+			}
+
+			if ( $valid_answers < 2 ) {
+				return new WP_Error(
+					'ppq_insufficient_answers',
+					__( 'At least 2 answer options with text are required.', 'pressprimer-quiz' )
+				);
+			}
+
+			if ( $correct_answers < 1 ) {
+				return new WP_Error(
+					'ppq_no_correct_answer',
+					__( 'At least one answer must be marked as correct.', 'pressprimer-quiz' )
+				);
+			}
+		}
+
+		// Validate True/False questions
+		if ( 'tf' === $type ) {
+			if ( empty( $answers ) || ! is_array( $answers ) || count( $answers ) < 2 ) {
+				return new WP_Error(
+					'ppq_no_answers',
+					__( 'Both True and False answer options are required.', 'pressprimer-quiz' )
+				);
+			}
+
+			$valid_answers   = 0;
+			$correct_answers = 0;
+
+			foreach ( $answers as $answer ) {
+				$answer_text = isset( $answer['text'] ) ? wp_strip_all_tags( $answer['text'] ) : '';
+				$answer_text = trim( $answer_text );
+
+				if ( strlen( $answer_text ) >= 2 ) {
+					++$valid_answers;
+				}
+
+				$is_correct = isset( $answer['is_correct'] ) ? $answer['is_correct'] : ( isset( $answer['isCorrect'] ) ? $answer['isCorrect'] : false );
+				if ( $is_correct ) {
+					++$correct_answers;
+				}
+			}
+
+			if ( $valid_answers < 2 ) {
+				return new WP_Error(
+					'ppq_tf_empty_answers',
+					__( 'Both True and False answer options must have text (at least 2 characters each).', 'pressprimer-quiz' )
+				);
+			}
+
+			if ( $correct_answers !== 1 ) {
+				return new WP_Error(
+					'ppq_tf_single_correct',
+					__( 'True/False questions must have exactly one correct answer.', 'pressprimer-quiz' )
+				);
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Delete question (soft delete)
+	 *
+	 * Sets deleted_at timestamp instead of removing the record.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return bool|WP_Error True on success, WP_Error on failure.
+	 */
+	public function delete() {
+		if ( empty( $this->id ) ) {
+			return new WP_Error(
+				'ppq_no_id',
+				__( 'Cannot delete question without ID.', 'pressprimer-quiz' )
+			);
+		}
+
+		// Soft delete: set deleted_at timestamp
+		$this->deleted_at = current_time( 'mysql' );
+
+		return $this->save();
+	}
+
+	/**
+	 * Permanently delete question
+	 *
+	 * Removes the question record from the database.
+	 * Use with caution - this cannot be undone.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return bool|WP_Error True on success, WP_Error on failure.
+	 */
+	public function force_delete() {
+		return parent::delete();
+	}
+
+	/**
+	 * Restore soft-deleted question
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return bool|WP_Error True on success, WP_Error on failure.
+	 */
+	public function restore() {
+		if ( empty( $this->id ) ) {
+			return new WP_Error(
+				'ppq_no_id',
+				__( 'Cannot restore question without ID.', 'pressprimer-quiz' )
+			);
+		}
+
+		$this->deleted_at = null;
+
+		return $this->save();
+	}
+
+	/**
+	 * Get current revision
+	 *
+	 * Lazy loads and returns the current question revision.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param bool $force Force refresh from database.
+	 * @return PressPrimer_Quiz_Question_Revision|null Revision instance or null if not found.
+	 */
+	public function get_current_revision( $force = false ) {
+		if ( null === $this->_current_revision || $force ) {
+			if ( empty( $this->current_revision_id ) ) {
+				return null;
+			}
+
+			if ( class_exists( 'PressPrimer_Quiz_Question_Revision' ) ) {
+				$this->_current_revision = PressPrimer_Quiz_Question_Revision::get( $this->current_revision_id );
+			}
+		}
+
+		return $this->_current_revision;
+	}
+
+	/**
+	 * Get categories
+	 *
+	 * Lazy loads and returns question categories.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param bool $force Force refresh from database.
+	 * @return array Array of category objects.
+	 */
+	public function get_categories( $force = false ) {
+		if ( null === $this->_categories || $force ) {
+			if ( class_exists( 'PressPrimer_Quiz_Category' ) ) {
+				$this->_categories = PressPrimer_Quiz_Category::get_for_question( $this->id, 'category' );
+			} else {
+				$this->_categories = [];
+			}
+		}
+
+		return $this->_categories;
+	}
+
+	/**
+	 * Get tags
+	 *
+	 * Lazy loads and returns question tags.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param bool $force Force refresh from database.
+	 * @return array Array of tag objects.
+	 */
+	public function get_tags( $force = false ) {
+		if ( null === $this->_tags || $force ) {
+			if ( class_exists( 'PressPrimer_Quiz_Category' ) ) {
+				$this->_tags = PressPrimer_Quiz_Category::get_for_question( $this->id, 'tag' );
+			} else {
+				$this->_tags = [];
+			}
+		}
+
+		return $this->_tags;
+	}
+
+	/**
+	 * Set categories
+	 *
+	 * Updates the category relationships for this question.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array $category_ids Array of category IDs.
+	 * @return bool|WP_Error True on success, WP_Error on failure.
+	 */
+	public function set_categories( array $category_ids ) {
+		if ( empty( $this->id ) ) {
+			return new WP_Error(
+				'ppq_no_id',
+				__( 'Cannot set categories without question ID.', 'pressprimer-quiz' )
+			);
+		}
+
+		global $wpdb;
+		$tax_table = $wpdb->prefix . 'ppq_question_tax';
+
+		// Start transaction
+		$wpdb->query( 'START TRANSACTION' );
+
+		// Remove existing category relationships
+		$wpdb->delete(
+			$tax_table,
+			[
+				'question_id' => $this->id,
+				'taxonomy'    => 'category',
+			],
+			[ '%d', '%s' ]
+		);
+
+		// Add new relationships
+		foreach ( $category_ids as $category_id ) {
+			$category_id = absint( $category_id );
+			if ( $category_id > 0 ) {
+				$wpdb->insert(
+					$tax_table,
+					[
+						'question_id' => $this->id,
+						'category_id' => $category_id,
+						'taxonomy'    => 'category',
+					],
+					[ '%d', '%d', '%s' ]
+				);
+			}
+		}
+
+		// Commit transaction
+		$wpdb->query( 'COMMIT' );
+
+		// Clear cache
+		$this->_categories = null;
+
+		// Update counts for all affected categories
+		if ( class_exists( 'PressPrimer_Quiz_Category' ) ) {
+			PressPrimer_Quiz_Category::update_counts( null );
+		}
+
+		return true;
+	}
+
+	/**
+	 * Set tags
+	 *
+	 * Updates the tag relationships for this question.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array $tag_ids Array of tag IDs.
+	 * @return bool|WP_Error True on success, WP_Error on failure.
+	 */
+	public function set_tags( array $tag_ids ) {
+		if ( empty( $this->id ) ) {
+			return new WP_Error(
+				'ppq_no_id',
+				__( 'Cannot set tags without question ID.', 'pressprimer-quiz' )
+			);
+		}
+
+		global $wpdb;
+		$tax_table = $wpdb->prefix . 'ppq_question_tax';
+
+		// Start transaction
+		$wpdb->query( 'START TRANSACTION' );
+
+		// Remove existing tag relationships
+		$wpdb->delete(
+			$tax_table,
+			[
+				'question_id' => $this->id,
+				'taxonomy'    => 'tag',
+			],
+			[ '%d', '%s' ]
+		);
+
+		// Add new relationships
+		foreach ( $tag_ids as $tag_id ) {
+			$tag_id = absint( $tag_id );
+			if ( $tag_id > 0 ) {
+				$wpdb->insert(
+					$tax_table,
+					[
+						'question_id' => $this->id,
+						'category_id' => $tag_id,
+						'taxonomy'    => 'tag',
+					],
+					[ '%d', '%d', '%s' ]
+				);
+			}
+		}
+
+		// Commit transaction
+		$wpdb->query( 'COMMIT' );
+
+		// Clear cache
+		$this->_tags = null;
+
+		// Update counts for all affected tags
+		if ( class_exists( 'PressPrimer_Quiz_Category' ) ) {
+			PressPrimer_Quiz_Category::update_counts( null );
+		}
+
+		return true;
+	}
+
+	/**
+	 * Check if question is deleted
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return bool True if deleted, false otherwise.
+	 */
+	public function is_deleted() {
+		return ! empty( $this->deleted_at );
+	}
+
+	/**
+	 * Get question usage count
+	 *
+	 * Returns the number of quizzes using this question.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @return int Usage count.
+	 */
+	public function get_usage_count() {
+		global $wpdb;
+
+		$quiz_items_table = $wpdb->prefix . 'ppq_quiz_items';
+
+		$count = $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(DISTINCT quiz_id) FROM {$quiz_items_table} WHERE question_id = %d", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$this->id
+			)
+		);
+
+		return absint( $count );
+	}
+
+	/**
+	 * Find questions
+	 *
+	 * Extended find method with additional filters for questions.
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array $args Query arguments.
+	 * @return array Array of question instances.
+	 */
+	public static function find_questions( array $args = [] ) {
+		$defaults = [
+			'type'              => null,
+			'status'            => null,
+			'difficulty_author' => null,
+			'author_id'         => null,
+			'exclude_deleted'   => true,
+			'category_id'       => null,
+			'tag_id'            => null,
+		];
+
+		$args = wp_parse_args( $args, $defaults );
+
+		// Build where conditions
+		$where = [];
+
+		if ( ! empty( $args['type'] ) ) {
+			$where['type'] = $args['type'];
+		}
+
+		if ( ! empty( $args['status'] ) ) {
+			$where['status'] = $args['status'];
+		}
+
+		if ( ! empty( $args['difficulty_author'] ) ) {
+			$where['difficulty_author'] = $args['difficulty_author'];
+		}
+
+		if ( ! empty( $args['author_id'] ) ) {
+			$where['author_id'] = absint( $args['author_id'] );
+		}
+
+		if ( $args['exclude_deleted'] ) {
+			// Note: PressPrimer_Quiz_Model::find() doesn't support IS NULL,
+			// so we'll need to filter after or extend the query
+			// For now, we'll handle this with a custom query
+		}
+
+		// Use parent find for simple cases
+		if ( empty( $args['category_id'] ) && empty( $args['tag_id'] ) && $args['exclude_deleted'] ) {
+			return self::find_with_deleted_filter( $where, $args );
+		}
+
+		return self::find( [ 'where' => $where ] );
+	}
+
+	/**
+	 * Find questions excluding deleted
+	 *
+	 * @since 1.0.0
+	 *
+	 * @param array $where Where conditions.
+	 * @param array $args  Additional arguments.
+	 * @return array Array of question instances.
+	 */
+	private static function find_with_deleted_filter( array $where, array $args ) {
+		global $wpdb;
+
+		$table            = static::get_full_table_name();
+		$queryable_fields = static::get_queryable_fields();
+
+		// Build WHERE clause with field validation using %i placeholder for identifiers.
+		// Start with deleted_at IS NULL (no placeholder needed for this static clause).
+		$where_clauses  = [ 'deleted_at IS NULL' ];
+		$prepare_values = [];
+
+		foreach ( $where as $field => $value ) {
+			// Validate field name against whitelist to prevent SQL injection.
+			if ( ! in_array( $field, $queryable_fields, true ) ) {
+				continue;
+			}
+
+			// Use %i for field name (identifier) and %s for value.
+			$where_clauses[]  = '%i = %s';
+			$prepare_values[] = $field;
+			$prepare_values[] = $value;
+		}
+
+		// Build ORDER BY clause with field validation using %i placeholder.
+		$order_by_field = sanitize_key( $args['order_by'] ?? 'id' );
+		if ( ! in_array( $order_by_field, $queryable_fields, true ) ) {
+			$order_by_field = 'id'; // Default to safe field.
+		}
+		// Validate order direction - only ASC or DESC allowed, default to DESC.
+		$is_asc = 'ASC' === strtoupper( $args['order'] ?? 'DESC' );
+
+		// Build LIMIT clause.
+		$limit_sql    = '';
+		$limit_values = [];
+		if ( isset( $args['limit'] ) ) {
+			$limit  = absint( $args['limit'] );
+			$offset = absint( $args['offset'] ?? 0 );
+			if ( $offset > 0 ) {
+				$limit_sql      = 'LIMIT %d, %d';
+				$limit_values[] = $offset;
+				$limit_values[] = $limit;
+			} else {
+				$limit_sql      = 'LIMIT %d';
+				$limit_values[] = $limit;
+			}
+		}
+
+		// Build WHERE clause.
+		$where_sql = 'WHERE ' . implode( ' AND ', $where_clauses );
+
+		// Add order_by field to prepare values.
+		$prepare_values[] = $order_by_field;
+		// Add limit values.
+		$prepare_values = array_merge( $prepare_values, $limit_values );
+
+		// Build and prepare the query with hardcoded ORDER direction to satisfy security review.
+		// Order direction is not interpolated - we use separate query strings for ASC vs DESC.
+		if ( $is_asc ) {
+			$query = $wpdb->prepare( "SELECT * FROM {$table} {$where_sql} ORDER BY %i ASC {$limit_sql}", $prepare_values );
+		} else {
+			$query = $wpdb->prepare( "SELECT * FROM {$table} {$where_sql} ORDER BY %i DESC {$limit_sql}", $prepare_values );
+		}
+		$rows = $wpdb->get_results( $query );
+
+		// Convert to model instances.
+		$results = [];
+		if ( $rows ) {
+			foreach ( $rows as $row ) {
+				$results[] = static::from_row( $row );
+			}
+		}
+
+		return $results;
+	}
+}
