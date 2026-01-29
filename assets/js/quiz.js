@@ -47,18 +47,32 @@
 			}
 
 			// Check if user is guest and get email
+			const $emailForm = $('.ppq-guest-email-form');
 			const $emailInput = $('#ppq-guest-email');
 			let guestEmail = '';
+			const emailRequired = $emailForm.length && $emailForm.data('email-required') === 1;
 
 			if ($emailInput.length) {
 				guestEmail = $emailInput.val().trim();
 
-				// Validate email if provided
+				// Check if email is required
+				if (emailRequired && !guestEmail) {
+					this.showError(ppqQuiz.strings.emailRequired);
+					$emailInput.focus();
+					$emailInput.addClass('ppq-input-error');
+					return;
+				}
+
+				// Validate email format if provided
 				if (guestEmail && !this.isValidEmail(guestEmail)) {
 					this.showError(pressprimerQuiz.strings.emailRequired);
 					$emailInput.focus();
+					$emailInput.addClass('ppq-input-error');
 					return;
 				}
+
+				// Clear error state
+				$emailInput.removeClass('ppq-input-error');
 			}
 
 			// Disable button and show loading state
@@ -216,6 +230,16 @@
 		fiveMinuteWarningAnnounced: false,
 		oneMinuteWarningAnnounced: false,
 
+		// Assignment deadline tracking
+		deadlineTimestamp: null,      // Unix timestamp when submission deadline passes
+		allowLate: false,             // Whether late submissions are allowed
+		autoSubmitDeadline: false,    // Whether to auto-submit when deadline passes
+		deadlineRemaining: null,      // Seconds until deadline
+		deadlineInterval: null,       // Interval for deadline countdown
+		deadlineWarningAnnounced: false,
+		isDeadlineSubmit: false,      // Track if submission was triggered by deadline
+		isUsingDeadlineAsTimer: false, // Track if main timer is using deadline instead of time limit
+
 		/**
 		 * Initialize quiz interface
 		 */
@@ -268,13 +292,16 @@
 			this.updateProgress();
 			this.updateNavButtons();
 
+			// Assignment deadline tracking (set by Educator addon via data attributes)
+			this.deadlineTimestamp = parseInt(this.$container.data('deadline-timestamp'), 10) || null;
+			this.allowLate = this.$container.data('allow-late') === 1 || this.$container.data('allow-late') === '1';
+			this.autoSubmitDeadline = this.$container.data('auto-submit-deadline') === 1 || this.$container.data('auto-submit-deadline') === '1';
+
 			// Start active time tracking
 			this.startActiveTimeTracking();
 
-			// Start timer if timed quiz
-			if (this.timeLimit && this.timeRemaining) {
-				this.startTimer();
-			}
+			// Determine effective time remaining considering both quiz time limit and assignment deadline
+			this.initEffectiveTimer();
 
 			// Show starting question (first unanswered on resume, or first question)
 			this.showQuestion(startQuestion);
@@ -1320,6 +1347,7 @@
 		startTimer: function() {
 			const self = this;
 			const $timer = $('#ppq-timer');
+			const $timerContainer = $timer.closest('.ppq-timer-container');
 
 			// Update timer every second
 			this.timerInterval = setInterval(function() {
@@ -1332,9 +1360,11 @@
 				$timer.text(timeString);
 
 				// Update timer styling and announce warnings
+				// Add classes to both timer and container (for theme compatibility)
 				if (self.timeRemaining <= 60) {
 					// Last minute - danger (red, fast pulse)
 					$timer.removeClass('ppq-timer-warning').addClass('ppq-timer-danger');
+					$timerContainer.removeClass('ppq-timer-warning').addClass('ppq-timer-danger');
 
 					// Announce one minute warning to screen readers (once)
 					if (!self.oneMinuteWarningAnnounced) {
@@ -1347,6 +1377,7 @@
 				} else if (self.timeRemaining <= 300) {
 					// Last 5 minutes - warning (orange, slow pulse)
 					$timer.addClass('ppq-timer-warning').removeClass('ppq-timer-danger');
+					$timerContainer.addClass('ppq-timer-warning').removeClass('ppq-timer-danger');
 
 					// Announce five minute warning to screen readers (once)
 					if (!self.fiveMinuteWarningAnnounced) {
@@ -1370,7 +1401,206 @@
 		 * Handle time expiration
 		 */
 		handleTimeExpired: function() {
+			// If the timer was actually the assignment deadline, mark it as such
+			if (this.isUsingDeadlineAsTimer) {
+				this.isDeadlineSubmit = true;
+			}
 			// Auto-submit quiz (no alert - will redirect to results with timeout message)
+			this.submitQuiz(true);
+		},
+
+		/**
+		 * Initialize effective timer
+		 *
+		 * Determines whether to use quiz time limit, assignment deadline, or both.
+		 * When both exist, uses whichever expires first.
+		 */
+		initEffectiveTimer: function() {
+			const hasTimeLimit = this.timeLimit && this.timeRemaining;
+			const hasDeadline = this.deadlineTimestamp;
+
+			if (!hasTimeLimit && !hasDeadline) {
+				// No timer needed
+				return;
+			}
+
+			if (hasTimeLimit && hasDeadline) {
+				// Both exist - determine which expires first
+				const now = Math.floor(Date.now() / 1000);
+				const deadlineRemaining = this.deadlineTimestamp - now;
+
+				if (deadlineRemaining <= 0) {
+					// Deadline already passed
+					if (this.autoSubmitDeadline && !this.allowLate) {
+						this.handleDeadlineExpired();
+						return;
+					}
+					// Late allowed, just use time limit
+					this.startTimer();
+					return;
+				}
+
+				// Use whichever is shorter
+				if (deadlineRemaining < this.timeRemaining) {
+					// Deadline is sooner than time limit - use deadline as effective timer
+					this.timeRemaining = deadlineRemaining;
+					this.isUsingDeadlineAsTimer = true;
+					this.startTimer();
+				} else {
+					// Time limit is sooner - use time limit, but also track deadline
+					this.startTimer();
+					// Set up deadline checker in background (deadline might matter for late policy)
+					this.startDeadlineChecker();
+				}
+			} else if (hasTimeLimit) {
+				// Only time limit, use standard timer
+				this.startTimer();
+			} else if (hasDeadline) {
+				// Only deadline, use deadline timer
+				this.initDeadlineTimer();
+			}
+		},
+
+		/**
+		 * Initialize deadline timer
+		 *
+		 * Shows a countdown timer if within 1 hour of deadline.
+		 * Auto-submits when deadline passes (if late not allowed).
+		 */
+		initDeadlineTimer: function() {
+			if (!this.deadlineTimestamp) {
+				return;
+			}
+
+			// Calculate seconds until deadline
+			const now = Math.floor(Date.now() / 1000);
+			this.deadlineRemaining = this.deadlineTimestamp - now;
+
+			// If deadline already passed
+			if (this.deadlineRemaining <= 0) {
+				if (this.autoSubmitDeadline && !this.allowLate) {
+					// Auto-submit immediately
+					this.handleDeadlineExpired();
+				}
+				// If late allowed, just let them continue
+				return;
+			}
+
+			// Only show timer if within 1 hour (3600 seconds)
+			const ONE_HOUR = 3600;
+			if (this.deadlineRemaining <= ONE_HOUR) {
+				this.startDeadlineTimer();
+			} else {
+				// Schedule to start showing timer when within 1 hour
+				const self = this;
+				const delayMs = (this.deadlineRemaining - ONE_HOUR) * 1000;
+				setTimeout(function() {
+					self.deadlineRemaining = ONE_HOUR;
+					self.startDeadlineTimer();
+				}, delayMs);
+
+				// Also set up a hidden interval to check for deadline
+				this.startDeadlineChecker();
+			}
+		},
+
+		/**
+		 * Start deadline countdown timer display
+		 */
+		startDeadlineTimer: function() {
+			const self = this;
+			const $timer = $('#ppq-timer');
+
+			// Show timer element if hidden (for quizzes without time limit)
+			if (!this.timeLimit) {
+				$timer.show();
+			}
+
+			// Clear any existing interval
+			if (this.deadlineInterval) {
+				clearInterval(this.deadlineInterval);
+			}
+
+			// Update display immediately
+			this.updateDeadlineDisplay();
+
+			// Start countdown
+			this.deadlineInterval = setInterval(function() {
+				self.deadlineRemaining--;
+
+				// Update display
+				self.updateDeadlineDisplay();
+
+				// Warning announcements
+				if (self.deadlineRemaining <= 300 && !self.deadlineWarningAnnounced) {
+					self.deadlineWarningAnnounced = true;
+					self.announceToScreenReader(
+						pressprimerQuiz.strings.deadlineWarning || 'Warning: The submission deadline is approaching!',
+						'polite'
+					);
+				}
+
+				// Deadline reached
+				if (self.deadlineRemaining <= 0) {
+					clearInterval(self.deadlineInterval);
+					self.handleDeadlineExpired();
+				}
+			}, 1000);
+		},
+
+		/**
+		 * Start a hidden checker for deadline (when more than 1 hour away)
+		 */
+		startDeadlineChecker: function() {
+			const self = this;
+
+			// Check every minute
+			this.deadlineInterval = setInterval(function() {
+				const now = Math.floor(Date.now() / 1000);
+				const remaining = self.deadlineTimestamp - now;
+
+				if (remaining <= 0) {
+					clearInterval(self.deadlineInterval);
+					self.handleDeadlineExpired();
+				}
+			}, 60000);
+		},
+
+		/**
+		 * Update deadline timer display
+		 */
+		updateDeadlineDisplay: function() {
+			const $timer = $('#ppq-timer');
+			const $timerContainer = $timer.closest('.ppq-timer-container');
+			const minutes = Math.floor(this.deadlineRemaining / 60);
+			const seconds = this.deadlineRemaining % 60;
+			const timeString = this.padZero(minutes) + ':' + this.padZero(seconds);
+			$timer.text(timeString);
+
+			// Apply warning styles to both timer and container (for theme compatibility)
+			if (this.deadlineRemaining <= 60) {
+				$timer.removeClass('ppq-timer-warning').addClass('ppq-timer-danger');
+				$timerContainer.removeClass('ppq-timer-warning').addClass('ppq-timer-danger');
+			} else if (this.deadlineRemaining <= 300) {
+				$timer.addClass('ppq-timer-warning').removeClass('ppq-timer-danger');
+				$timerContainer.addClass('ppq-timer-warning').removeClass('ppq-timer-danger');
+			}
+		},
+
+		/**
+		 * Handle deadline expiration
+		 */
+		handleDeadlineExpired: function() {
+			// If late submissions are allowed, don't auto-submit
+			if (this.allowLate) {
+				// User can continue, will be marked as late on server
+				return;
+			}
+
+			// Mark this as a deadline-triggered submission
+			this.isDeadlineSubmit = true;
+
+			// Auto-submit quiz
 			this.submitQuiz(true);
 		},
 
@@ -1410,6 +1640,11 @@
 				clearInterval(this.timerInterval);
 			}
 
+			// Stop deadline timer if running
+			if (this.deadlineInterval) {
+				clearInterval(this.deadlineInterval);
+			}
+
 			// Wait for any pending saves to complete
 			const waitForSaves = function() {
 				// Check if still saving or have pending saves
@@ -1447,6 +1682,7 @@
 					nonce: pressprimerQuiz.nonce,
 					attempt_id: this.attemptId,
 					timed_out: this.isAutoSubmit,
+					deadline_submit: this.isDeadlineSubmit,
 					current_url: window.location.href,
 					active_elapsed_ms: finalActiveElapsedMs,
 					guest_token: this.guestToken
@@ -1465,10 +1701,21 @@
 						// Re-enable submit button
 						$submitButton.prop('disabled', false).removeClass('ppq-loading');
 						self.isSubmitting = false;
+						self.isDeadlineSubmit = false;
 
 						// Restart timer if needed
 						if (self.timeLimit && self.timeRemaining > 0) {
 							self.startTimer();
+						}
+
+						// Restart deadline tracking if deadline hasn't passed
+						if (self.deadlineTimestamp && !self.timeLimit) {
+							const now = Math.floor(Date.now() / 1000);
+							const remaining = self.deadlineTimestamp - now;
+							if (remaining > 0) {
+								self.deadlineRemaining = remaining;
+								self.startDeadlineTimer();
+							}
 						}
 					}
 				},
@@ -1476,10 +1723,21 @@
 					alert(pressprimerQuiz.strings.error);
 					$submitButton.prop('disabled', false).removeClass('ppq-loading');
 					self.isSubmitting = false;
+					self.isDeadlineSubmit = false;
 
 					// Restart timer if needed
 					if (self.timeLimit && self.timeRemaining > 0) {
 						self.startTimer();
+					}
+
+					// Restart deadline tracking if deadline hasn't passed
+					if (self.deadlineTimestamp && !self.timeLimit) {
+						const now = Math.floor(Date.now() / 1000);
+						const remaining = self.deadlineTimestamp - now;
+						if (remaining > 0) {
+							self.deadlineRemaining = remaining;
+							self.startDeadlineTimer();
+						}
 					}
 				}
 			});

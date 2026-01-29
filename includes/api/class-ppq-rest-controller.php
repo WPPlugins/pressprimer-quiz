@@ -510,10 +510,36 @@ class PressPrimer_Quiz_REST_Controller {
 		$where        = [ 'q.deleted_at IS NULL' ];
 		$where_values = [];
 
-		// Filter by owner for users who can only manage their own content
+		// Filter by owner for users who can only manage their own content.
+		// For quiz building, teachers need to see questions from accessible banks too.
 		if ( ! current_user_can( 'pressprimer_quiz_manage_all' ) ) {
-			$where[]        = 'q.owner_id = %d';
-			$where_values[] = get_current_user_id();
+			$user_id = get_current_user_id();
+
+			/**
+			 * Filter additional bank IDs a user can access questions from.
+			 *
+			 * Allows addons (like Educator) to grant access to questions from
+			 * shared banks based on group membership or other criteria.
+			 *
+			 * @since 2.0.0
+			 *
+			 * @param array $accessible_bank_ids Array of bank IDs user can access. Default empty.
+			 * @param int   $user_id             User ID being checked.
+			 */
+			$accessible_bank_ids = apply_filters( 'pressprimer_quiz_accessible_bank_ids', [], $user_id );
+			$accessible_bank_ids = array_filter( array_map( 'absint', $accessible_bank_ids ) );
+
+			if ( ! empty( $accessible_bank_ids ) ) {
+				// User can see their own questions OR questions from accessible banks.
+				$bank_placeholders = implode( ',', array_fill( 0, count( $accessible_bank_ids ), '%d' ) );
+				$where[]           = "(q.author_id = %d OR q.id IN (SELECT question_id FROM {$bank_questions_table} WHERE bank_id IN ({$bank_placeholders})))";
+				$where_values[]    = $user_id;
+				$where_values      = array_merge( $where_values, $accessible_bank_ids );
+			} else {
+				// Default: only show questions authored by user.
+				$where[]        = 'q.author_id = %d';
+				$where_values[] = $user_id;
+			}
 		}
 
 		// Filter by status if provided
@@ -893,10 +919,19 @@ class PressPrimer_Quiz_REST_Controller {
 			);
 
 			// Check if content changed (create new revision if it did)
-			$current_revision = $question->get_current_revision();
-			$new_hash         = PressPrimer_Quiz_Question_Revision::generate_hash( $data['stem'], $answers );
+			$current_revision       = $question->get_current_revision();
+			$new_hash               = PressPrimer_Quiz_Question_Revision::generate_hash( $data['stem'], $answers );
+			$new_feedback_correct   = wp_kses_post( $data['feedbackCorrect'] ?? '' );
+			$new_feedback_incorrect = wp_kses_post( $data['feedbackIncorrect'] ?? '' );
 
-			if ( ! $current_revision || $current_revision->content_hash !== $new_hash ) {
+			// Check if feedback changed (feedback is also part of revision content).
+			$feedback_changed = false;
+			if ( $current_revision ) {
+				$feedback_changed = ( $current_revision->feedback_correct !== $new_feedback_correct )
+					|| ( $current_revision->feedback_incorrect !== $new_feedback_incorrect );
+			}
+
+			if ( ! $current_revision || $current_revision->content_hash !== $new_hash || $feedback_changed ) {
 				// Create new revision
 				$revision                     = new PressPrimer_Quiz_Question_Revision();
 				$revision->question_id        = $question->id;
@@ -904,8 +939,8 @@ class PressPrimer_Quiz_REST_Controller {
 				$revision->stem               = wp_kses_post( $data['stem'] ?? '' );
 				$revision->answers_json       = wp_json_encode( $answers );
 				$revision->settings_json      = wp_json_encode( [] );
-				$revision->feedback_correct   = wp_kses_post( $data['feedbackCorrect'] ?? '' );
-				$revision->feedback_incorrect = wp_kses_post( $data['feedbackIncorrect'] ?? '' );
+				$revision->feedback_correct   = $new_feedback_correct;
+				$revision->feedback_incorrect = $new_feedback_incorrect;
 				$revision->content_hash       = $new_hash;
 				$revision->created_by         = get_current_user_id();
 
@@ -1033,12 +1068,44 @@ class PressPrimer_Quiz_REST_Controller {
 	public function get_banks( $request ) {
 		$user_id = get_current_user_id();
 
-		// Admins can see all banks, others see only their own
+		// Admins can see all banks, others see only their own plus shared banks.
 		if ( current_user_can( 'pressprimer_quiz_manage_all' ) ) {
 			$banks = PressPrimer_Quiz_Bank::get_all();
 		} else {
 			$banks = PressPrimer_Quiz_Bank::get_for_user( $user_id );
+
+			// Allow addons to add additional accessible banks (e.g., shared banks).
+			$additional_bank_ids = apply_filters( 'pressprimer_quiz_accessible_bank_ids', array(), $user_id );
+			$additional_bank_ids = array_filter( array_map( 'absint', $additional_bank_ids ) );
+
+			if ( ! empty( $additional_bank_ids ) ) {
+				// Get IDs of banks we already have.
+				$existing_ids = array_map(
+					function ( $bank ) {
+						return $bank->id;
+					},
+					$banks
+				);
+
+				// Add banks that aren't already in the list.
+				foreach ( $additional_bank_ids as $bank_id ) {
+					if ( ! in_array( $bank_id, $existing_ids, true ) ) {
+						$bank = PressPrimer_Quiz_Bank::get( $bank_id );
+						if ( $bank ) {
+							$banks[] = $bank;
+						}
+					}
+				}
+			}
 		}
+
+		// Sort banks alphabetically by name.
+		usort(
+			$banks,
+			function ( $a, $b ) {
+				return strcasecmp( $a->name, $b->name );
+			}
+		);
 
 		$data = array_map(
 			function ( $bank ) {
@@ -1264,14 +1331,42 @@ class PressPrimer_Quiz_REST_Controller {
 	/**
 	 * Get quizzes
 	 *
+	 * Returns quizzes the current user can access. Administrators see all quizzes,
+	 * while teachers see only their own quizzes.
+	 *
 	 * @since 1.0.0
+	 * @since 2.0.0 Implemented with owner filtering.
 	 *
 	 * @param WP_REST_Request $request Request object.
 	 * @return WP_REST_Response Response object.
 	 */
 	public function get_quizzes( $request ) {
-		// TODO: Implement listing with pagination/filters
-		return new WP_REST_Response( [], 200 );
+		$user_id = get_current_user_id();
+
+		// Build query args.
+		$args = array(
+			'order_by' => 'title',
+			'order'    => 'ASC',
+			'limit'    => 100,
+		);
+
+		// Non-admins only see their own quizzes.
+		if ( ! current_user_can( 'manage_options' ) ) {
+			$args['where'] = array( 'owner_id' => $user_id );
+		}
+
+		$quizzes = PressPrimer_Quiz_Quiz::find( $args );
+
+		$items = array();
+
+		foreach ( $quizzes as $quiz ) {
+			$items[] = array(
+				'id'    => $quiz->id,
+				'title' => $quiz->title,
+			);
+		}
+
+		return new WP_REST_Response( $items, 200 );
 	}
 
 	/**
@@ -1373,6 +1468,8 @@ class PressPrimer_Quiz_REST_Controller {
 			'theme_settings_json'   => $quiz->theme_settings_json,
 			'band_feedback_json'    => $quiz->band_feedback_json,
 			'generation_mode'       => $quiz->generation_mode,
+			'access_mode'           => $quiz->access_mode,
+			'login_message'         => $quiz->login_message,
 		];
 
 		return new WP_REST_Response( $data, 200 );
@@ -1417,9 +1514,12 @@ class PressPrimer_Quiz_REST_Controller {
 					'show_answers'          => sanitize_key( $data['show_answers'] ?? 'after_submit' ),
 					'enable_confidence'     => ! empty( $data['enable_confidence'] ),
 					'theme'                 => sanitize_key( $data['theme'] ?? 'default' ),
+					'display_density'       => sanitize_key( $data['display_density'] ?? 'default' ),
 					'theme_settings_json'   => $data['theme_settings_json'] ?? null,
 					'band_feedback_json'    => $data['band_feedback_json'] ?? null,
 					'generation_mode'       => sanitize_key( $data['generation_mode'] ?? 'fixed' ),
+					'access_mode'           => sanitize_key( $data['access_mode'] ?? 'default' ),
+					'login_message'         => wp_kses_post( $data['login_message'] ?? '' ),
 				]
 			);
 
@@ -1489,9 +1589,12 @@ class PressPrimer_Quiz_REST_Controller {
 			$quiz->show_answers          = sanitize_key( $data['show_answers'] ?? 'after_submit' );
 			$quiz->enable_confidence     = ! empty( $data['enable_confidence'] );
 			$quiz->theme                 = sanitize_key( $data['theme'] ?? 'default' );
+			$quiz->display_density       = sanitize_key( $data['display_density'] ?? 'default' );
 			$quiz->theme_settings_json   = $data['theme_settings_json'] ?? null;
 			$quiz->band_feedback_json    = $data['band_feedback_json'] ?? null;
 			$quiz->generation_mode       = sanitize_key( $data['generation_mode'] ?? 'fixed' );
+			$quiz->access_mode           = sanitize_key( $data['access_mode'] ?? 'default' );
+			$quiz->login_message         = wp_kses_post( $data['login_message'] ?? '' );
 
 			$result = $quiz->save();
 
@@ -1864,6 +1967,16 @@ class PressPrimer_Quiz_REST_Controller {
 				: 'tutorial';
 		}
 
+		if ( isset( $data['default_access_mode'] ) ) {
+			$sanitized['default_access_mode'] = in_array( $data['default_access_mode'], [ 'guest_optional', 'guest_required', 'login_required' ], true )
+				? $data['default_access_mode']
+				: 'guest_optional';
+		}
+
+		if ( isset( $data['login_message_default'] ) ) {
+			$sanitized['login_message_default'] = wp_kses_post( $data['login_message_default'] );
+		}
+
 		// Email settings
 		if ( isset( $data['email_from_name'] ) ) {
 			$sanitized['email_from_name'] = sanitize_text_field( $data['email_from_name'] );
@@ -1965,6 +2078,23 @@ class PressPrimer_Quiz_REST_Controller {
 			$sanitized['appearance_border_radius'] = ( '' !== $radius && null !== $radius ) ? absint( $radius ) : '';
 		}
 
+		if ( isset( $data['display_density'] ) ) {
+			$density                      = sanitize_key( $data['display_density'] );
+			$sanitized['display_density'] = in_array( $density, [ 'standard', 'condensed' ], true ) ? $density : 'standard';
+		}
+
+		/**
+		 * Filter the sanitized settings before saving.
+		 *
+		 * Allows addons to add their own settings to be saved via the core REST API.
+		 *
+		 * @since 2.0.0
+		 *
+		 * @param array $sanitized Already sanitized settings from core plugin.
+		 * @param array $data      Raw input data from the REST request.
+		 */
+		$sanitized = apply_filters( 'pressprimer_quiz_sanitize_settings', $sanitized, $data );
+
 		// Merge with existing settings
 		$merged = array_merge( $existing, $sanitized );
 
@@ -1975,6 +2105,52 @@ class PressPrimer_Quiz_REST_Controller {
 		// This prevents issues with persistent object caching plugins (Redis, Memcached, etc.)
 		wp_cache_delete( PressPrimer_Quiz_Admin_Settings::OPTION_NAME, 'options' );
 		wp_cache_delete( 'alloptions', 'options' );
+
+		// Determine which section was updated based on the keys.
+		$section = 'general';
+		if ( isset( $sanitized['email_from_name'] ) || isset( $sanitized['email_results_auto_send'] ) ) {
+			$section = 'email';
+		} elseif ( isset( $sanitized['social_sharing_twitter'] ) || isset( $sanitized['social_sharing_facebook'] ) ) {
+			$section = 'sharing';
+		} elseif ( isset( $sanitized['appearance_font_family'] ) || isset( $sanitized['appearance_primary_color'] ) ) {
+			$section = 'appearance';
+		} elseif ( isset( $sanitized['remove_data_on_uninstall'] ) && 1 === count( $sanitized ) ) {
+			$section = 'advanced';
+		}
+
+		// Build list of actually changed settings (compare old vs new values).
+		$actual_changes = array();
+		foreach ( $sanitized as $key => $new_value ) {
+			$old_value = isset( $existing[ $key ] ) ? $existing[ $key ] : null;
+			// Use loose comparison to handle type differences (e.g., "1" vs 1).
+			// phpcs:ignore Universal.Operators.StrictComparisons.LooseNotEqual
+			if ( $old_value != $new_value ) {
+				$actual_changes[] = array(
+					'field'  => $key,
+					'before' => $old_value,
+					'after'  => $new_value,
+				);
+			}
+		}
+
+		// Only fire the hook if something actually changed.
+		if ( ! empty( $actual_changes ) ) {
+			/**
+			 * Fires after settings are updated.
+			 *
+			 * @since 2.0.0
+			 *
+			 * @param string $section The settings section that was updated.
+			 * @param array  $data    The changed settings data with before/after values.
+			 */
+			do_action(
+				'pressprimer_quiz_settings_updated',
+				$section,
+				array(
+					'changes' => $actual_changes,
+				)
+			);
+		}
 
 		return new WP_REST_Response(
 			[
@@ -2378,13 +2554,14 @@ class PressPrimer_Quiz_REST_Controller {
 	public function send_test_email( $request ) {
 		$data  = $request->get_json_params();
 		$email = sanitize_email( $data['email'] ?? '' );
+		$type  = isset( $data['type'] ) ? sanitize_key( $data['type'] ) : 'results';
 
 		if ( empty( $email ) || ! is_email( $email ) ) {
 			return new WP_Error( 'invalid_email', __( 'Please provide a valid email address.', 'pressprimer-quiz' ), [ 'status' => 400 ] );
 		}
 
-		// Send test email
-		$sent = PressPrimer_Quiz_Email_Service::send_test_email( $email );
+		// Send test email based on type.
+		$sent = PressPrimer_Quiz_Email_Service::send_test_email( $email, $type );
 
 		if ( $sent ) {
 			return new WP_REST_Response(

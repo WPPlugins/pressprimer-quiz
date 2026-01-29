@@ -1537,6 +1537,20 @@ Good luck with your studies!',
 			$sanitized['remove_data_on_uninstall'] = false;
 		}
 
+		// Sanitize default access mode
+		if ( isset( $input['default_access_mode'] ) ) {
+			$access_mode = sanitize_key( $input['default_access_mode'] );
+			if ( ! in_array( $access_mode, [ 'guest_optional', 'guest_required', 'login_required' ], true ) ) {
+				$access_mode = 'guest_optional';
+			}
+			$sanitized['default_access_mode'] = $access_mode;
+		}
+
+		// Sanitize default login message
+		if ( isset( $input['login_message_default'] ) ) {
+			$sanitized['login_message_default'] = wp_kses_post( $input['login_message_default'] );
+		}
+
 		// Sanitize appearance settings
 		if ( isset( $input['appearance_font_family'] ) ) {
 			$sanitized['appearance_font_family'] = sanitize_text_field( $input['appearance_font_family'] );
@@ -1574,6 +1588,15 @@ Good luck with your studies!',
 		if ( isset( $input['appearance_border_radius'] ) ) {
 			$radius                                = $input['appearance_border_radius'];
 			$sanitized['appearance_border_radius'] = ( '' !== $radius && null !== $radius ) ? absint( $radius ) : '';
+		}
+
+		// Sanitize display density
+		if ( isset( $input['display_density'] ) ) {
+			$density = sanitize_key( $input['display_density'] );
+			if ( ! in_array( $density, [ 'standard', 'condensed' ], true ) ) {
+				$density = 'standard';
+			}
+			$sanitized['display_density'] = $density;
 		}
 
 		// Merge with existing settings to preserve any not in the form
@@ -1723,9 +1746,76 @@ Good luck with your studies!',
 		// Use integer for wp_localize_script compatibility (0 or 1)
 		$settings['remove_data_on_uninstall'] = $remove_data_value ? 1 : 0;
 
-		return [
+		/**
+		 * Filter the settings tabs displayed on the settings page.
+		 *
+		 * Premium addons can add their own tabs to the settings interface.
+		 * Each tab should have a unique key and specify its label.
+		 *
+		 * Example usage:
+		 * ```php
+		 * add_filter( 'pressprimer_quiz_settings_tabs', function( $tabs ) {
+		 *     $tabs['groups'] = [
+		 *         'label' => __( 'Groups', 'pressprimer-quiz-groups' ),
+		 *         'order' => 60,
+		 *     ];
+		 *     return $tabs;
+		 * } );
+		 * ```
+		 *
+		 * @since 2.0.0
+		 *
+		 * @param array $tabs Default settings tabs.
+		 */
+		$settings_tabs = apply_filters(
+			'pressprimer_quiz_settings_tabs',
+			[
+				'general'     => [
+					'label' => __( 'General', 'pressprimer-quiz' ),
+					'order' => 10,
+				],
+				'appearance'  => [
+					'label' => __( 'Appearance', 'pressprimer-quiz' ),
+					'order' => 20,
+				],
+				'email'       => [
+					'label' => __( 'Email', 'pressprimer-quiz' ),
+					'order' => 30,
+				],
+				'ai'          => [
+					'label' => __( 'AI', 'pressprimer-quiz' ),
+					'order' => 40,
+				],
+				'integration' => [
+					'label' => __( 'Integrations', 'pressprimer-quiz' ),
+					'order' => 50,
+				],
+				'advanced'    => [
+					'label' => __( 'Advanced', 'pressprimer-quiz' ),
+					'order' => 100,
+				],
+			]
+		);
+
+		/**
+		 * Filters the settings page header mascot image URL.
+		 *
+		 * Used by Enterprise addon for white-label branding.
+		 *
+		 * @since 2.0.0
+		 *
+		 * @param string $mascot_url Default mascot image URL.
+		 */
+		$settings_mascot = apply_filters(
+			'pressprimer_quiz_settings_header_mascot',
+			PRESSPRIMER_QUIZ_PLUGIN_URL . 'assets/images/construction-mascot.png'
+		);
+
+		$data = [
 			'pluginUrl'      => PRESSPRIMER_QUIZ_PLUGIN_URL,
+			'settingsMascot' => $settings_mascot,
 			'settings'       => $settings,
+			'settingsTabs'   => $settings_tabs,
 			'apiKeyStatus'   => $key_status,
 			'apiModels'      => $available_models,
 			'modelPref'      => $model_pref,
@@ -1765,20 +1855,26 @@ Good luck with your studies!',
 				'repairTables' => wp_create_nonce( 'pressprimer_quiz_repair_tables_nonce' ),
 			],
 			'lmsStatus'      => [
-				'learndash' => [
+				// Alphabetical order
+				'learndash'  => [
 					'installed' => defined( 'LEARNDASH_VERSION' ),
 					'active'    => defined( 'LEARNDASH_VERSION' ),
 					'version'   => defined( 'LEARNDASH_VERSION' ) ? LEARNDASH_VERSION : null,
 				],
-				'tutorlms'  => [
-					'installed' => defined( 'TUTOR_VERSION' ),
-					'active'    => defined( 'TUTOR_VERSION' ),
-					'version'   => defined( 'TUTOR_VERSION' ) ? TUTOR_VERSION : null,
+				'learnpress' => [
+					'installed' => defined( 'LEARNPRESS_VERSION' ),
+					'active'    => defined( 'LEARNPRESS_VERSION' ),
+					'version'   => defined( 'LEARNPRESS_VERSION' ) ? LEARNPRESS_VERSION : null,
 				],
-				'lifterlms' => [
+				'lifterlms'  => [
 					'installed' => defined( 'LLMS_VERSION' ),
 					'active'    => defined( 'LLMS_VERSION' ),
 					'version'   => defined( 'LLMS_VERSION' ) ? LLMS_VERSION : null,
+				],
+				'tutorlms'   => [
+					'installed' => defined( 'TUTOR_VERSION' ),
+					'active'    => defined( 'TUTOR_VERSION' ),
+					'version'   => defined( 'TUTOR_VERSION' ) ? TUTOR_VERSION : null,
 				],
 			],
 		];

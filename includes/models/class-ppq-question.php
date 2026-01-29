@@ -224,7 +224,50 @@ class PressPrimer_Quiz_Question extends PressPrimer_Quiz_Model {
 		}
 
 		// Call parent create
-		return parent::create( $data );
+		$question_id = parent::create( $data );
+
+		// Fire action hook for addons (e.g., audit logging).
+		if ( ! is_wp_error( $question_id ) ) {
+			/**
+			 * Fires after a question is created.
+			 *
+			 * @since 2.0.0
+			 *
+			 * @param int   $question_id The question ID.
+			 * @param array $data        The question data.
+			 */
+			do_action( 'pressprimer_quiz_question_created', $question_id, $data );
+		}
+
+		return $question_id;
+	}
+
+	/**
+	 * Save changes to database
+	 *
+	 * Updates the record in the database with hook for addons.
+	 *
+	 * @since 2.0.0
+	 *
+	 * @return bool|WP_Error True on success, WP_Error on failure.
+	 */
+	public function save() {
+		$result = parent::save();
+
+		// Fire action hook for addons (e.g., audit logging).
+		// Only fire if not a soft-delete or restore operation (those have their own hooks).
+		if ( true === $result && null === $this->deleted_at ) {
+			/**
+			 * Fires after a question is updated.
+			 *
+			 * @since 2.0.0
+			 *
+			 * @param PressPrimer_Quiz_Question $question The question instance.
+			 */
+			do_action( 'pressprimer_quiz_question_updated', $this );
+		}
+
+		return $result;
 	}
 
 	/**
@@ -413,7 +456,23 @@ class PressPrimer_Quiz_Question extends PressPrimer_Quiz_Model {
 		// Soft delete: set deleted_at timestamp
 		$this->deleted_at = current_time( 'mysql' );
 
-		return $this->save();
+		$result = parent::save(); // Use parent::save() to avoid triggering _updated hook.
+
+		// Update question counts for all banks containing this question.
+		if ( true === $result ) {
+			$this->update_bank_counts();
+
+			/**
+			 * Fires after a question is soft-deleted.
+			 *
+			 * @since 2.0.0
+			 *
+			 * @param PressPrimer_Quiz_Question $question The question instance.
+			 */
+			do_action( 'pressprimer_quiz_question_deleted', $this );
+		}
+
+		return $result;
 	}
 
 	/**
@@ -447,7 +506,23 @@ class PressPrimer_Quiz_Question extends PressPrimer_Quiz_Model {
 
 		$this->deleted_at = null;
 
-		return $this->save();
+		$result = parent::save(); // Use parent::save() to avoid triggering _updated hook.
+
+		// Update question counts for all banks containing this question.
+		if ( true === $result ) {
+			$this->update_bank_counts();
+
+			/**
+			 * Fires after a question is restored from soft-delete.
+			 *
+			 * @since 2.0.0
+			 *
+			 * @param PressPrimer_Quiz_Question $question The question instance.
+			 */
+			do_action( 'pressprimer_quiz_question_restored', $this );
+		}
+
+		return $result;
 	}
 
 	/**
@@ -655,6 +730,42 @@ class PressPrimer_Quiz_Question extends PressPrimer_Quiz_Model {
 	 */
 	public function is_deleted() {
 		return ! empty( $this->deleted_at );
+	}
+
+	/**
+	 * Update question counts for all banks containing this question
+	 *
+	 * Called when a question is soft-deleted or restored to keep
+	 * bank question_count values accurate.
+	 *
+	 * @since 2.0.0
+	 *
+	 * @return void
+	 */
+	protected function update_bank_counts() {
+		if ( empty( $this->id ) || ! class_exists( 'PressPrimer_Quiz_Bank' ) ) {
+			return;
+		}
+
+		global $wpdb;
+
+		$bank_questions_table = $wpdb->prefix . 'ppq_bank_questions';
+
+		// Get all banks containing this question.
+		$bank_ids = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT DISTINCT bank_id FROM {$bank_questions_table} WHERE question_id = %d", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$this->id
+			)
+		);
+
+		// Update each bank's question count.
+		foreach ( $bank_ids as $bank_id ) {
+			$bank = PressPrimer_Quiz_Bank::get( $bank_id );
+			if ( $bank ) {
+				$bank->update_question_count();
+			}
+		}
 	}
 
 	/**

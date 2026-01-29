@@ -3,7 +3,7 @@
  * Plugin Name:       PressPrimer Quiz
  * Plugin URI:        https://pressprimer.com/quiz
  * Description:       Enterprise-grade quiz and assessment platform for WordPress educators.
- * Version:           1.0.0
+ * Version:           2.0.0
  * Requires at least: 6.4
  * Requires PHP:      7.4
  * Author:            PressPrimer
@@ -23,12 +23,12 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Plugin constants
-define( 'PRESSPRIMER_QUIZ_VERSION', '1.0.0' );
+define( 'PRESSPRIMER_QUIZ_VERSION', '2.0.0' );
 define( 'PRESSPRIMER_QUIZ_PLUGIN_FILE', __FILE__ );
 define( 'PRESSPRIMER_QUIZ_PLUGIN_PATH', plugin_dir_path( __FILE__ ) );
 define( 'PRESSPRIMER_QUIZ_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'PRESSPRIMER_QUIZ_PLUGIN_BASENAME', plugin_basename( __FILE__ ) );
-define( 'PRESSPRIMER_QUIZ_DB_VERSION', '1.0.6' );
+define( 'PRESSPRIMER_QUIZ_DB_VERSION', '2.0.2' );
 
 // Composer autoloader (for smalot/pdfparser and other vendor dependencies)
 if ( file_exists( PRESSPRIMER_QUIZ_PLUGIN_PATH . 'vendor/autoload.php' ) ) {
@@ -60,3 +60,59 @@ function pressprimer_quiz_init() {
 	$plugin->run();
 }
 add_action( 'init', 'pressprimer_quiz_init', 0 );
+
+/**
+ * Get the addon manager instance
+ *
+ * Returns the singleton instance of the addon manager for addon registration
+ * and compatibility checking.
+ *
+ * @since 2.0.0
+ *
+ * @return PressPrimer_Quiz_Addon_Manager The addon manager instance.
+ */
+function pressprimer_quiz_addon_manager() {
+	return PressPrimer_Quiz_Addon_Manager::get_instance();
+}
+
+/**
+ * Register a premium addon
+ *
+ * Helper function for addons to register themselves with the addon manager.
+ *
+ * Example usage:
+ * ```php
+ * add_action( 'pressprimer_quiz_register_addons', function() {
+ *     pressprimer_quiz_register_addon( 'ppq-educator', [
+ *         'name'     => 'PressPrimer Quiz Educator',
+ *         'version'  => '1.0.0',
+ *         'file'     => __FILE__,
+ *         'requires' => '2.0.0',
+ *         'tier'     => 'educator',
+ *     ] );
+ * } );
+ * ```
+ *
+ * @since 2.0.0
+ *
+ * @param string $slug   Unique addon identifier.
+ * @param array  $config Addon configuration array.
+ * @return bool True on success, false if already registered.
+ */
+function pressprimer_quiz_register_addon( $slug, $config ) {
+	return pressprimer_quiz_addon_manager()->register( $slug, $config );
+}
+
+/**
+ * Check if a premium addon is active
+ *
+ * Use this to conditionally enable features that depend on premium addons.
+ *
+ * @since 2.0.0
+ *
+ * @param string $slug Addon slug to check.
+ * @return bool True if addon is registered and compatible.
+ */
+function pressprimer_quiz_addon_active( $slug ) {
+	return pressprimer_quiz_addon_manager()->is_active( $slug );
+}

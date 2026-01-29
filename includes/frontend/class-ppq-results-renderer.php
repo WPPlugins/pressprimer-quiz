@@ -65,6 +65,10 @@ class PressPrimer_Quiz_Results_Renderer {
 		// Get theme class
 		$theme_class = PressPrimer_Quiz_Theme_Loader::get_theme_class( PressPrimer_Quiz_Theme_Loader::get_quiz_theme( $quiz ) );
 
+		// Get display density class
+		$density       = $quiz->get_effective_display_density();
+		$density_class = 'condensed' === $density ? 'ppq-quiz--condensed' : '';
+
 		/**
 		 * Filter which sections are displayed on the results page.
 		 *
@@ -97,7 +101,7 @@ class PressPrimer_Quiz_Results_Renderer {
 		// Build output
 		ob_start();
 		?>
-		<div class="ppq-results-container <?php echo esc_attr( $theme_class ); ?>">
+		<div class="ppq-results-container <?php echo esc_attr( $theme_class ); ?> <?php echo esc_attr( $density_class ); ?>">
 			<?php
 			/**
 			 * Fires before the results content is rendered.
@@ -287,6 +291,22 @@ class PressPrimer_Quiz_Results_Renderer {
 					</div>
 				<?php endif; ?>
 			</div>
+
+			<?php
+			/**
+			 * Fires after the score summary display.
+			 *
+			 * Premium addons can use this to add additional score-related information,
+			 * such as badges, achievements, or comparative analytics.
+			 *
+			 * @since 2.0.0
+			 *
+			 * @param PressPrimer_Quiz_Attempt $attempt The attempt object.
+			 * @param PressPrimer_Quiz_Quiz    $quiz    The quiz object.
+			 * @param array                    $results The calculated results data.
+			 */
+			do_action( 'pressprimer_quiz_results_after_score', $attempt, $quiz, $results );
+			?>
 		</div>
 		<?php
 	}
@@ -662,15 +682,34 @@ class PressPrimer_Quiz_Results_Renderer {
 		// Get theme class
 		$theme_class = PressPrimer_Quiz_Theme_Loader::get_theme_class( PressPrimer_Quiz_Theme_Loader::get_quiz_theme( $quiz ) );
 
+		// Get display density class
+		$density       = $quiz->get_effective_display_density();
+		$density_class = 'condensed' === $density ? 'ppq-quiz--condensed' : '';
+
 		// Build output
 		ob_start();
 		?>
-		<div id="ppq-question-review" class="ppq-question-review-container <?php echo esc_attr( $theme_class ); ?>">
+		<div id="ppq-question-review" class="ppq-question-review-container <?php echo esc_attr( $theme_class ); ?> <?php echo esc_attr( $density_class ); ?>">
 			<h2 class="ppq-review-title"><?php esc_html_e( 'Question Review', 'pressprimer-quiz' ); ?></h2>
 
 			<?php foreach ( $items as $index => $item ) : ?>
 				<?php $this->render_single_question_review( $item, $index + 1, count( $items ), $quiz, $show_correct_answers ); ?>
 			<?php endforeach; ?>
+
+			<?php
+			/**
+			 * Fires after the question review section.
+			 *
+			 * Premium addons can use this to add additional review content,
+			 * such as detailed analytics or learning recommendations.
+			 *
+			 * @since 2.0.0
+			 *
+			 * @param PressPrimer_Quiz_Attempt $attempt The attempt object.
+			 * @param PressPrimer_Quiz_Quiz    $quiz    The quiz object.
+			 */
+			do_action( 'pressprimer_quiz_results_after_review', $attempt, $quiz );
+			?>
 		</div>
 		<?php
 		return ob_get_clean();

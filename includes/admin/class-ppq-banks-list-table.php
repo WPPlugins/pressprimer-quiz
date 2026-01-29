@@ -49,7 +49,7 @@ class PressPrimer_Quiz_Banks_List_Table extends WP_List_Table {
 	 * @return array Column headers.
 	 */
 	public function get_columns() {
-		return [
+		$columns = [
 			'cb'          => '<input type="checkbox" />',
 			'name'        => __( 'Name', 'pressprimer-quiz' ),
 			'description' => __( 'Description', 'pressprimer-quiz' ),
@@ -57,6 +57,29 @@ class PressPrimer_Quiz_Banks_List_Table extends WP_List_Table {
 			'author'      => __( 'Author', 'pressprimer-quiz' ),
 			'date'        => __( 'Date', 'pressprimer-quiz' ),
 		];
+
+		/**
+		 * Filter the columns displayed in the banks list table.
+		 *
+		 * Premium addons can add custom columns to display additional data.
+		 *
+		 * Example usage:
+		 * ```php
+		 * add_filter( 'pressprimer_quiz_bank_list_columns', function( $columns ) {
+		 *     // Add "Shared With" column before date
+		 *     $date = $columns['date'];
+		 *     unset( $columns['date'] );
+		 *     $columns['shared_with'] = __( 'Shared With', 'pressprimer-quiz-groups' );
+		 *     $columns['date'] = $date;
+		 *     return $columns;
+		 * } );
+		 * ```
+		 *
+		 * @since 2.0.0
+		 *
+		 * @param array $columns Column headers array.
+		 */
+		return apply_filters( 'pressprimer_quiz_bank_list_columns', $columns );
 	}
 
 	/**
@@ -271,6 +294,26 @@ class PressPrimer_Quiz_Banks_List_Table extends WP_List_Table {
 			case 'questions':
 				return absint( $item->question_count );
 			default:
+				/**
+				 * Fires for custom columns in the banks list table.
+				 *
+				 * Premium addons should hook here to output content for their custom columns.
+				 *
+				 * Example usage:
+				 * ```php
+				 * add_action( 'pressprimer_quiz_bank_list_column', function( $column_name, $bank ) {
+				 *     if ( 'shared_with' === $column_name ) {
+				 *         echo esc_html( $this->get_shared_groups( $bank->id ) );
+				 *     }
+				 * }, 10, 2 );
+				 * ```
+				 *
+				 * @since 2.0.0
+				 *
+				 * @param string $column_name The column name/key.
+				 * @param object $item        The bank object.
+				 */
+				do_action( 'pressprimer_quiz_bank_list_column', $column_name, $item );
 				return '';
 		}
 	}
@@ -328,15 +371,35 @@ class PressPrimer_Quiz_Banks_List_Table extends WP_List_Table {
 
 		$title = '<strong><a href="' . esc_url( $view_url ) . '">' . esc_html( $item->name ) . '</a></strong>';
 
-		// Row actions
+		// Row actions.
 		$actions         = [];
 		$actions['view'] = '<a href="' . esc_url( $view_url ) . '">' . __( 'Questions', 'pressprimer-quiz' ) . '</a>';
 
-		// Check ownership for edit/delete
+		// Check ownership for edit/delete.
 		if ( current_user_can( 'pressprimer_quiz_manage_all' ) || absint( $item->owner_id ) === get_current_user_id() ) {
 			$actions['edit']   = '<a href="' . esc_url( $edit_url ) . '">' . __( 'Edit', 'pressprimer-quiz' ) . '</a>';
 			$actions['delete'] = '<a href="' . esc_url( $delete_url ) . '" onclick="return confirm(\'' . esc_js( __( 'Are you sure you want to delete this bank?', 'pressprimer-quiz' ) ) . '\');">' . __( 'Delete', 'pressprimer-quiz' ) . '</a>';
 		}
+
+		/**
+		 * Filters the row actions displayed for each bank.
+		 *
+		 * Premium addons can add custom actions like Export or Share.
+		 *
+		 * Example usage:
+		 * ```php
+		 * add_filter( 'pressprimer_quiz_bank_row_actions', function( $actions, $bank ) {
+		 *     $actions['export'] = '<a href="...">Export</a>';
+		 *     return $actions;
+		 * }, 10, 2 );
+		 * ```
+		 *
+		 * @since 2.0.0
+		 *
+		 * @param array  $actions Row actions array.
+		 * @param object $bank    Bank object.
+		 */
+		$actions = apply_filters( 'pressprimer_quiz_bank_row_actions', $actions, $item );
 
 		return $title . $this->row_actions( $actions );
 	}

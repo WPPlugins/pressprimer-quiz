@@ -121,6 +121,11 @@ class PressPrimer_Quiz_Quiz_Renderer {
 		$user_id      = get_current_user_id();
 		$is_logged_in = $user_id > 0;
 
+		// Check access mode
+		$access_mode          = $quiz->get_effective_access_mode();
+		$login_required       = 'login_required' === $access_mode && ! $is_logged_in;
+		$guest_email_required = $quiz->is_guest_email_required() && ! $is_logged_in;
+
 		// Get user's attempts
 		$previous_attempts   = [];
 		$in_progress_attempt = null;
@@ -221,11 +226,15 @@ class PressPrimer_Quiz_Quiz_Renderer {
 		// Get theme class
 		$theme_class = PressPrimer_Quiz_Theme_Loader::get_theme_class( PressPrimer_Quiz_Theme_Loader::get_quiz_theme( $quiz ) );
 
+		// Get display density class
+		$density       = $quiz->get_effective_display_density();
+		$density_class = 'condensed' === $density ? 'ppq-quiz--condensed' : '';
+
 		// Start output buffering
 		ob_start();
 
 		?>
-		<div class="ppq-quiz-landing <?php echo esc_attr( $theme_class ); ?>" data-quiz-id="<?php echo esc_attr( $quiz->id ); ?>">
+		<div class="ppq-quiz-landing <?php echo esc_attr( $theme_class ); ?> <?php echo esc_attr( $density_class ); ?>" data-quiz-id="<?php echo esc_attr( $quiz->id ); ?>" data-density="<?php echo esc_attr( $density ); ?>">
 
 			<?php if ( $quiz->featured_image_id ) : ?>
 				<div class="ppq-quiz-header-image">
@@ -425,7 +434,58 @@ class PressPrimer_Quiz_Quiz_Renderer {
 						</div>
 					<?php endif; ?>
 
-					<?php if ( $in_progress_attempt && $in_progress_attempt->can_resume() ) : ?>
+					<?php if ( $login_required ) : ?>
+						<div class="ppq-login-required">
+							<div class="ppq-login-required-icon" aria-hidden="true">🔒</div>
+							<div class="ppq-login-required-message">
+								<?php echo wp_kses_post( wpautop( $quiz->get_login_message() ) ); ?>
+							</div>
+							<?php
+							$login_url = wp_login_url( get_permalink() );
+							/**
+							 * Filter the login URL shown when login is required for a quiz.
+							 *
+							 * Use this to customize the login URL, for example to redirect to
+							 * WooCommerce, MemberPress, or another membership plugin login page.
+							 *
+							 * @since 2.0.0
+							 *
+							 * @param string                $login_url The login URL.
+							 * @param PressPrimer_Quiz_Quiz $quiz      The quiz object.
+							 */
+							$login_url = apply_filters( 'pressprimer_quiz_login_url', $login_url, $quiz );
+							?>
+							<a href="<?php echo esc_url( $login_url ); ?>"
+								class="ppq-button ppq-button-primary ppq-button-large ppq-login-button">
+								<span class="ppq-button-icon" aria-hidden="true">🔐</span>
+								<?php esc_html_e( 'Log In to Take Quiz', 'pressprimer-quiz' ); ?>
+							</a>
+							<?php if ( get_option( 'users_can_register' ) ) : ?>
+								<?php
+								$register_url = wp_registration_url();
+								/**
+								 * Filter the registration URL shown when login is required for a quiz.
+								 *
+								 * @since 2.0.0
+								 *
+								 * @param string                $register_url The registration URL.
+								 * @param PressPrimer_Quiz_Quiz $quiz         The quiz object.
+								 */
+								$register_url = apply_filters( 'pressprimer_quiz_register_url', $register_url, $quiz );
+								?>
+								<p class="ppq-register-prompt">
+									<?php
+									printf(
+										/* translators: %s: registration link */
+										esc_html__( "Don't have an account? %s", 'pressprimer-quiz' ),
+										'<a href="' . esc_url( $register_url ) . '">' . esc_html__( 'Register here', 'pressprimer-quiz' ) . '</a>'
+									);
+									?>
+								</p>
+							<?php endif; ?>
+						</div>
+
+					<?php elseif ( $in_progress_attempt && $in_progress_attempt->can_resume() ) : ?>
 						<div class="ppq-notice ppq-notice-info ppq-resume-notice">
 							<p>
 								<?php esc_html_e( 'You have an in-progress attempt. You can resume where you left off.', 'pressprimer-quiz' ); ?>
@@ -439,18 +499,31 @@ class PressPrimer_Quiz_Quiz_Renderer {
 					<?php elseif ( $can_start ) : ?>
 
 						<?php if ( ! $is_logged_in ) : ?>
-							<div class="ppq-guest-email-form">
+							<div class="ppq-guest-email-form" data-email-required="<?php echo esc_attr( $guest_email_required ? '1' : '0' ); ?>">
 								<label for="ppq-guest-email" class="ppq-form-label">
-									<?php esc_html_e( 'Email Address (Optional)', 'pressprimer-quiz' ); ?>
+									<?php
+									if ( $guest_email_required ) {
+										esc_html_e( 'Email Address (Required)', 'pressprimer-quiz' );
+									} else {
+										esc_html_e( 'Email Address (Optional)', 'pressprimer-quiz' );
+									}
+									?>
 								</label>
 								<p class="ppq-form-help">
-									<?php esc_html_e( 'Enter your email to save your progress and receive your results.', 'pressprimer-quiz' ); ?>
+									<?php
+									if ( $guest_email_required ) {
+										esc_html_e( 'Please enter your email address to take this quiz.', 'pressprimer-quiz' );
+									} else {
+										esc_html_e( 'Enter your email to save your progress and receive your results.', 'pressprimer-quiz' );
+									}
+									?>
 								</p>
 								<input type="email"
 										id="ppq-guest-email"
 										class="ppq-input ppq-email-input"
 										placeholder="<?php esc_attr_e( 'your@email.com', 'pressprimer-quiz' ); ?>"
-										autocomplete="email">
+										autocomplete="email"
+										<?php echo $guest_email_required ? 'required' : ''; ?>>
 							</div>
 						<?php endif; ?>
 
@@ -563,6 +636,10 @@ class PressPrimer_Quiz_Quiz_Renderer {
 		// Get theme class
 		$theme_class = PressPrimer_Quiz_Theme_Loader::get_theme_class( PressPrimer_Quiz_Theme_Loader::get_quiz_theme( $quiz ) );
 
+		// Get display density class
+		$density       = $quiz->get_effective_display_density();
+		$density_class = 'condensed' === $density ? 'ppq-quiz--condensed' : '';
+
 		// Find first unanswered question (for resume functionality)
 		$first_unanswered = 0;
 		foreach ( $items as $index => $item ) {
@@ -587,6 +664,41 @@ class PressPrimer_Quiz_Quiz_Renderer {
 		 */
 		do_action( 'pressprimer_quiz_before_quiz_interface', $attempt, $quiz );
 
+		/**
+		 * Filter extra data attributes for the quiz interface container.
+		 *
+		 * Allows addons (e.g., Educator) to pass additional data to the quiz JavaScript.
+		 * Keys should be attribute names WITHOUT the 'data-' prefix. Values must be scalar.
+		 *
+		 * Example usage for assignment deadlines:
+		 *   return array(
+		 *       'deadline-timestamp'  => $deadline_timestamp,
+		 *       'allow-late'          => $allow_late ? '1' : '0',
+		 *       'auto-submit-deadline'=> '1',
+		 *   );
+		 *
+		 * @since 2.0.0
+		 *
+		 * @param array                    $extra_data Empty array to add attributes to.
+		 * @param PressPrimer_Quiz_Attempt $attempt    The current attempt object.
+		 * @param PressPrimer_Quiz_Quiz    $quiz       The quiz object.
+		 */
+		$extra_data_attributes = apply_filters( 'pressprimer_quiz_interface_data_attributes', array(), $attempt, $quiz );
+
+		// Build extra data attributes string.
+		$extra_attrs_html = '';
+		if ( is_array( $extra_data_attributes ) ) {
+			foreach ( $extra_data_attributes as $key => $value ) {
+				// Skip non-scalar values.
+				if ( ! is_scalar( $value ) ) {
+					continue;
+				}
+				// Sanitize key (letters, numbers, hyphens only).
+				$key               = preg_replace( '/[^a-z0-9-]/', '', strtolower( $key ) );
+				$extra_attrs_html .= ' data-' . esc_attr( $key ) . '="' . esc_attr( $value ) . '"';
+			}
+		}
+
 		// Start output buffering
 		ob_start();
 
@@ -594,7 +706,7 @@ class PressPrimer_Quiz_Quiz_Renderer {
 		<!-- Skip link for keyboard users -->
 		<a href="#ppq-questions-container" class="ppq-skip-link"><?php esc_html_e( 'Skip to questions', 'pressprimer-quiz' ); ?></a>
 
-		<div class="ppq-quiz-interface <?php echo esc_attr( $theme_class ); ?>"
+		<div class="ppq-quiz-interface <?php echo esc_attr( $theme_class ); ?> <?php echo esc_attr( $density_class ); ?>"
 			role="main"
 			aria-label="<?php esc_attr_e( 'Quiz', 'pressprimer-quiz' ); ?>"
 			data-attempt-id="<?php echo esc_attr( $attempt->id ); ?>"
@@ -607,7 +719,9 @@ class PressPrimer_Quiz_Quiz_Renderer {
 			data-time-limit="<?php echo esc_attr( $time_limit ); ?>"
 			data-time-remaining="<?php echo esc_attr( $time_remaining ); ?>"
 			data-start-question="<?php echo esc_attr( $first_unanswered ); ?>"
-			data-active-elapsed-ms="<?php echo esc_attr( $attempt->active_elapsed_ms ?? 0 ); ?>">
+			data-active-elapsed-ms="<?php echo esc_attr( $attempt->active_elapsed_ms ?? 0 ); ?>"
+			data-density="<?php echo esc_attr( $density ); ?>"
+			<?php echo $extra_attrs_html; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- All attributes escaped in loop above. ?>>
 
 			<?php
 			/**
@@ -916,6 +1030,14 @@ class PressPrimer_Quiz_Quiz_Renderer {
 			PRESSPRIMER_QUIZ_VERSION
 		);
 
+		// Enqueue condensed mode CSS (loaded but only applied via .ppq-quiz--condensed class)
+		wp_enqueue_style(
+			'ppq-condensed',
+			PRESSPRIMER_QUIZ_PLUGIN_URL . 'assets/css/condensed.css',
+			[ 'ppq-quiz' ],
+			PRESSPRIMER_QUIZ_VERSION
+		);
+
 		// Enqueue theme CSS
 		if ( $quiz ) {
 			PressPrimer_Quiz_Theme_Loader::enqueue_quiz_theme( $quiz );
@@ -934,47 +1056,63 @@ class PressPrimer_Quiz_Quiz_Renderer {
 			true
 		);
 
-		// Localize script with data
+		// Build strings array with core strings.
+		$strings = [
+			'startingQuiz'              => __( 'Starting quiz...', 'pressprimer-quiz' ),
+			'error'                     => __( 'An error occurred. Please try again.', 'pressprimer-quiz' ),
+			'emailRequired'             => __( 'Please enter a valid email address.', 'pressprimer-quiz' ),
+			'submittingQuiz'            => __( 'Submitting quiz...', 'pressprimer-quiz' ),
+			'confirmSubmit'             => __( 'Are you sure you want to submit your quiz? You cannot change your answers after submitting.', 'pressprimer-quiz' ),
+			'timeExpired'               => __( 'Time has expired. Your quiz is being submitted automatically.', 'pressprimer-quiz' ),
+			'deadlineExpired'           => __( 'The submission deadline has passed. Your quiz is being submitted automatically.', 'pressprimer-quiz' ),
+			'saved'                     => __( 'Saved', 'pressprimer-quiz' ),
+			'saving'                    => __( 'Saving...', 'pressprimer-quiz' ),
+			'saveFailed'                => __( 'Save failed', 'pressprimer-quiz' ),
+			'unansweredTitle'           => __( 'Unanswered Questions', 'pressprimer-quiz' ),
+			'unansweredSingle'          => __( 'Question {question} has not been answered.', 'pressprimer-quiz' ),
+			'unansweredMultiple'        => __( 'Questions {questions} have not been answered.', 'pressprimer-quiz' ),
+			'unansweredMany'            => __( 'You have {count} unanswered questions.', 'pressprimer-quiz' ),
+			'goToQuestion'              => __( 'Go to Question {question}', 'pressprimer-quiz' ),
+			'submitAnyway'              => __( 'Submit Anyway', 'pressprimer-quiz' ),
+			'skipNotAllowedTooltip'     => __( 'You must answer this question to proceed.', 'pressprimer-quiz' ),
+			'skipNotAllowedTooltipPage' => __( 'You must answer all questions on this page to proceed.', 'pressprimer-quiz' ),
+			'pageOf'                    => __( 'Page {current} of {total}', 'pressprimer-quiz' ),
+			'backwardNotAllowed'        => __( 'You cannot go back to previous questions in this quiz.', 'pressprimer-quiz' ),
+			'correct'                   => __( 'Correct!', 'pressprimer-quiz' ),
+			// Accessibility strings for screen readers.
+			'fiveMinuteWarning'         => __( 'Warning: Five minutes remaining!', 'pressprimer-quiz' ),
+			'oneMinuteWarning'          => __( 'Warning: One minute remaining!', 'pressprimer-quiz' ),
+			'deadlineWarning'           => __( 'Warning: The submission deadline is approaching!', 'pressprimer-quiz' ),
+			/* translators: %1$s: current question number, %2$s: total questions */
+			'questionOf'                => __( 'Question {current} of {total}', 'pressprimer-quiz' ),
+			'incorrect'                 => __( 'Incorrect', 'pressprimer-quiz' ),
+			'checkAnswer'               => __( 'Check Answer', 'pressprimer-quiz' ),
+			'checking'                  => __( 'Checking...', 'pressprimer-quiz' ),
+			// Browser confirmation dialogs.
+			'unsavedChanges'            => __( 'You have unsaved answers. Are you sure you want to leave?', 'pressprimer-quiz' ),
+			'confirmLeave'              => __( 'Are you sure you want to leave this quiz? Your progress is saved, but you can only resume if the time limit allows.', 'pressprimer-quiz' ),
+			'offlineMessage'            => __( 'You are offline. Answers will be saved when connection is restored.', 'pressprimer-quiz' ),
+		];
+
+		/**
+		 * Filter the strings passed to the quiz JavaScript.
+		 *
+		 * Allows addons to add or modify localized strings.
+		 *
+		 * @since 2.0.0
+		 *
+		 * @param array $strings Localized strings.
+		 */
+		$strings = apply_filters( 'pressprimer_quiz_localize_strings', $strings );
+
+		// Localize script with data.
 		wp_localize_script(
 			'ppq-quiz',
 			'pressprimerQuiz',
 			[
 				'ajaxUrl' => admin_url( 'admin-ajax.php' ),
 				'nonce'   => wp_create_nonce( 'pressprimer_quiz_nonce' ),
-				'strings' => [
-					'startingQuiz'              => __( 'Starting quiz...', 'pressprimer-quiz' ),
-					'error'                     => __( 'An error occurred. Please try again.', 'pressprimer-quiz' ),
-					'emailRequired'             => __( 'Please enter a valid email address.', 'pressprimer-quiz' ),
-					'submittingQuiz'            => __( 'Submitting quiz...', 'pressprimer-quiz' ),
-					'confirmSubmit'             => __( 'Are you sure you want to submit your quiz? You cannot change your answers after submitting.', 'pressprimer-quiz' ),
-					'timeExpired'               => __( 'Time has expired. Your quiz is being submitted automatically.', 'pressprimer-quiz' ),
-					'saved'                     => __( 'Saved', 'pressprimer-quiz' ),
-					'saving'                    => __( 'Saving...', 'pressprimer-quiz' ),
-					'saveFailed'                => __( 'Save failed', 'pressprimer-quiz' ),
-					'unansweredTitle'           => __( 'Unanswered Questions', 'pressprimer-quiz' ),
-					'unansweredSingle'          => __( 'Question {question} has not been answered.', 'pressprimer-quiz' ),
-					'unansweredMultiple'        => __( 'Questions {questions} have not been answered.', 'pressprimer-quiz' ),
-					'unansweredMany'            => __( 'You have {count} unanswered questions.', 'pressprimer-quiz' ),
-					'goToQuestion'              => __( 'Go to Question {question}', 'pressprimer-quiz' ),
-					'submitAnyway'              => __( 'Submit Anyway', 'pressprimer-quiz' ),
-					'skipNotAllowedTooltip'     => __( 'You must answer this question to proceed.', 'pressprimer-quiz' ),
-					'skipNotAllowedTooltipPage' => __( 'You must answer all questions on this page to proceed.', 'pressprimer-quiz' ),
-					'pageOf'                    => __( 'Page {current} of {total}', 'pressprimer-quiz' ),
-					'backwardNotAllowed'        => __( 'You cannot go back to previous questions in this quiz.', 'pressprimer-quiz' ),
-					'correct'                   => __( 'Correct!', 'pressprimer-quiz' ),
-					// Accessibility strings for screen readers
-					'fiveMinuteWarning'         => __( 'Warning: Five minutes remaining!', 'pressprimer-quiz' ),
-					'oneMinuteWarning'          => __( 'Warning: One minute remaining!', 'pressprimer-quiz' ),
-					/* translators: %1$s: current question number, %2$s: total questions */
-					'questionOf'                => __( 'Question {current} of {total}', 'pressprimer-quiz' ),
-					'incorrect'                 => __( 'Incorrect', 'pressprimer-quiz' ),
-					'checkAnswer'               => __( 'Check Answer', 'pressprimer-quiz' ),
-					'checking'                  => __( 'Checking...', 'pressprimer-quiz' ),
-					// Browser confirmation dialogs
-					'unsavedChanges'            => __( 'You have unsaved answers. Are you sure you want to leave?', 'pressprimer-quiz' ),
-					'confirmLeave'              => __( 'Are you sure you want to leave this quiz? Your progress is saved, but you can only resume if the time limit allows.', 'pressprimer-quiz' ),
-					'offlineMessage'            => __( 'You are offline. Answers will be saved when connection is restored.', 'pressprimer-quiz' ),
-				],
+				'strings' => $strings,
 			]
 		);
 	}

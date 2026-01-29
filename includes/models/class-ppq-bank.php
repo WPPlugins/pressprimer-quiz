@@ -162,7 +162,49 @@ class PressPrimer_Quiz_Bank extends PressPrimer_Quiz_Model {
 		}
 
 		// Call parent create
-		return parent::create( $data );
+		$bank_id = parent::create( $data );
+
+		// Fire action hook for addons (e.g., audit logging).
+		if ( ! is_wp_error( $bank_id ) ) {
+			/**
+			 * Fires after a question bank is created.
+			 *
+			 * @since 2.0.0
+			 *
+			 * @param int   $bank_id The bank ID.
+			 * @param array $data    The bank data.
+			 */
+			do_action( 'pressprimer_quiz_bank_created', $bank_id, $data );
+		}
+
+		return $bank_id;
+	}
+
+	/**
+	 * Save changes to database
+	 *
+	 * Updates the record in the database with hook for addons.
+	 *
+	 * @since 2.0.0
+	 *
+	 * @return bool|WP_Error True on success, WP_Error on failure.
+	 */
+	public function save() {
+		$result = parent::save();
+
+		// Fire action hook for addons (e.g., audit logging).
+		if ( true === $result ) {
+			/**
+			 * Fires after a question bank is updated.
+			 *
+			 * @since 2.0.0
+			 *
+			 * @param PressPrimer_Quiz_Bank $bank The bank instance.
+			 */
+			do_action( 'pressprimer_quiz_bank_updated', $this );
+		}
+
+		return $result;
 	}
 
 	/**
@@ -359,13 +401,14 @@ class PressPrimer_Quiz_Bank extends PressPrimer_Quiz_Model {
 		global $wpdb;
 
 		$defaults = [
-			'type'       => null,
-			'difficulty' => null,
-			'search'     => null,
-			'order_by'   => 'bq.added_at',
-			'order'      => 'DESC',
-			'limit'      => null,
-			'offset'     => 0,
+			'type'        => null,
+			'difficulty'  => null,
+			'category_id' => null,
+			'search'      => null,
+			'order_by'    => 'bq.added_at',
+			'order'       => 'DESC',
+			'limit'       => null,
+			'offset'      => 0,
 		];
 
 		$args = wp_parse_args( $args, $defaults );
@@ -390,6 +433,15 @@ class PressPrimer_Quiz_Bank extends PressPrimer_Quiz_Model {
 		if ( ! empty( $args['difficulty'] ) ) {
 			$where_clauses[] = 'q.difficulty_author = %s';
 			$where_values[]  = $args['difficulty'];
+		}
+
+		// Filter by category
+		$category_join = '';
+		if ( ! empty( $args['category_id'] ) ) {
+			$question_tax_table = $wpdb->prefix . 'ppq_question_tax';
+			$category_join      = "INNER JOIN {$question_tax_table} qt ON q.id = qt.question_id AND qt.taxonomy = 'category'";
+			$where_clauses[]    = 'qt.category_id = %d';
+			$where_values[]     = absint( $args['category_id'] );
 		}
 
 		// Search in stem (join with revisions table)
@@ -427,6 +479,7 @@ class PressPrimer_Quiz_Bank extends PressPrimer_Quiz_Model {
 			SELECT q.*
 			FROM {$bank_questions_table} bq
 			INNER JOIN {$questions_table} q ON bq.question_id = q.id
+			{$category_join}
 			{$revision_join}
 			{$where_sql}
 			{$order_sql}
@@ -463,6 +516,87 @@ class PressPrimer_Quiz_Bank extends PressPrimer_Quiz_Model {
 	}
 
 	/**
+	 * Count questions with filters
+	 *
+	 * Returns count of questions matching the specified filters.
+	 *
+	 * @since 2.0.0
+	 *
+	 * @param array $args Filter arguments (same as get_questions but without limit/offset).
+	 * @return int Question count.
+	 */
+	public function count_questions( array $args = [] ) {
+		if ( empty( $this->id ) ) {
+			return 0;
+		}
+
+		global $wpdb;
+
+		$defaults = [
+			'type'        => null,
+			'difficulty'  => null,
+			'category_id' => null,
+			'search'      => null,
+		];
+
+		$args = wp_parse_args( $args, $defaults );
+
+		$bank_questions_table = $wpdb->prefix . 'ppq_bank_questions';
+		$questions_table      = $wpdb->prefix . 'ppq_questions';
+
+		// Build WHERE clauses.
+		$where_clauses = [ 'bq.bank_id = %d' ];
+		$where_values  = [ $this->id ];
+
+		// Exclude deleted questions.
+		$where_clauses[] = 'q.deleted_at IS NULL';
+
+		// Filter by type.
+		if ( ! empty( $args['type'] ) ) {
+			$where_clauses[] = 'q.type = %s';
+			$where_values[]  = $args['type'];
+		}
+
+		// Filter by difficulty.
+		if ( ! empty( $args['difficulty'] ) ) {
+			$where_clauses[] = 'q.difficulty_author = %s';
+			$where_values[]  = $args['difficulty'];
+		}
+
+		// Filter by category.
+		$category_join = '';
+		if ( ! empty( $args['category_id'] ) ) {
+			$question_tax_table = $wpdb->prefix . 'ppq_question_tax';
+			$category_join      = "INNER JOIN {$question_tax_table} qt ON q.id = qt.question_id AND qt.taxonomy = 'category'";
+			$where_clauses[]    = 'qt.category_id = %d';
+			$where_values[]     = absint( $args['category_id'] );
+		}
+
+		// Search in stem.
+		$revision_join = '';
+		if ( ! empty( $args['search'] ) ) {
+			$revisions_table = $wpdb->prefix . 'ppq_question_revisions';
+			$revision_join   = "LEFT JOIN {$revisions_table} qr ON q.current_revision_id = qr.id";
+			$where_clauses[] = 'qr.stem LIKE %s';
+			$where_values[]  = '%' . $wpdb->esc_like( $args['search'] ) . '%';
+		}
+
+		$where_sql = 'WHERE ' . implode( ' AND ', $where_clauses );
+
+		$query = "
+			SELECT COUNT(*)
+			FROM {$bank_questions_table} bq
+			INNER JOIN {$questions_table} q ON bq.question_id = q.id
+			{$category_join}
+			{$revision_join}
+			{$where_sql}
+		";
+
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Query built with placeholders.
+		return (int) $wpdb->get_var( $wpdb->prepare( $query, $where_values ) );
+	}
+
+	/**
 	 * Update question count
 	 *
 	 * Recalculates and updates the question_count field.
@@ -480,15 +614,17 @@ class PressPrimer_Quiz_Bank extends PressPrimer_Quiz_Model {
 
 		$bank_questions_table = $wpdb->prefix . 'ppq_bank_questions';
 		$banks_table          = $wpdb->prefix . 'ppq_banks';
+		$questions_table      = $wpdb->prefix . 'ppq_questions';
 
-		// Update count using subquery for accuracy
+		// Update count using subquery, excluding soft-deleted questions.
 		$result = $wpdb->query(
 			$wpdb->prepare(
 				"UPDATE {$banks_table}
 				SET question_count = (
 					SELECT COUNT(*)
-					FROM {$bank_questions_table}
-					WHERE bank_id = %d
+					FROM {$bank_questions_table} bq
+					INNER JOIN {$questions_table} q ON bq.question_id = q.id
+					WHERE bq.bank_id = %d AND q.deleted_at IS NULL
 				)
 				WHERE id = %d", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 				$this->id,
@@ -636,6 +772,10 @@ class PressPrimer_Quiz_Bank extends PressPrimer_Quiz_Model {
 			);
 		}
 
+		// Capture bank info before deletion for the hook.
+		$bank_id   = $this->id;
+		$bank_name = $this->name;
+
 		global $wpdb;
 		$bank_questions_table = $wpdb->prefix . 'ppq_bank_questions';
 
@@ -660,11 +800,26 @@ class PressPrimer_Quiz_Bank extends PressPrimer_Quiz_Model {
 		// Commit transaction
 		$wpdb->query( 'COMMIT' );
 
+		/**
+		 * Fires after a bank is deleted.
+		 *
+		 * @since 2.0.0
+		 *
+		 * @param int    $bank_id   The deleted bank's ID.
+		 * @param string $bank_name The deleted bank's name.
+		 */
+		do_action( 'pressprimer_quiz_bank_deleted', $bank_id, $bank_name );
+
 		return true;
 	}
 
 	/**
 	 * Check if user can access this bank
+	 *
+	 * In the free plugin, users can only access their own banks or banks
+	 * they have admin privileges for. The "shared" visibility setting
+	 * doesn't grant access by itself - it's a flag that addons (like Educator)
+	 * can use to enable group-based sharing.
 	 *
 	 * @since 1.0.0
 	 *
@@ -678,21 +833,28 @@ class PressPrimer_Quiz_Bank extends PressPrimer_Quiz_Model {
 
 		$user_id = absint( $user_id );
 
-		// Owner can always access
+		// Owner can always access.
 		if ( $user_id === absint( $this->owner_id ) ) {
 			return true;
 		}
 
-		// Admins can access all banks
+		// Admins can access all banks.
 		if ( user_can( $user_id, 'pressprimer_quiz_manage_all' ) ) {
 			return true;
 		}
 
-		// Shared banks can be accessed by other teachers (future feature)
-		if ( 'shared' === $this->visibility && user_can( $user_id, 'pressprimer_quiz_manage_own' ) ) {
-			return true;
-		}
-
-		return false;
+		/**
+		 * Filter whether user can access a bank.
+		 *
+		 * Allows addons to grant access to shared banks based on group membership
+		 * or other criteria. The free plugin returns false by default for non-owners.
+		 *
+		 * @since 2.0.0
+		 *
+		 * @param bool              $can_access Whether user can access. Default false.
+		 * @param PressPrimer_Quiz_Bank $bank   The bank being checked.
+		 * @param int               $user_id    User ID being checked.
+		 */
+		return apply_filters( 'pressprimer_quiz_can_access_bank', false, $this, $user_id );
 	}
 }

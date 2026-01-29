@@ -15,20 +15,12 @@ class ComposerStaticInit45d2b95f392478f64e574f46046b45be
         array (
             'Symfony\\Polyfill\\Mbstring\\' => 26,
         ),
-        'P' =>
-        array (
-            'PressPrimer\\Quiz\\' => 17,
-        ),
     );
 
     public static $prefixDirsPsr4 = array (
         'Symfony\\Polyfill\\Mbstring\\' =>
         array (
             0 => __DIR__ . '/..' . '/symfony/polyfill-mbstring',
-        ),
-        'PressPrimer\\Quiz\\' =>
-        array (
-            0 => __DIR__ . '/../..' . '/includes',
         ),
     );
 
