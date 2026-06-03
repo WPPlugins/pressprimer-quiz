@@ -137,6 +137,11 @@ class PressPrimer_Quiz_Migrator {
 		if ( version_compare( $from_version, '2.2.4', '<' ) ) {
 			self::migrate_to_2_2_4();
 		}
+
+		// Version 2.3.0: Add ma_scoring_mode column to quizzes table
+		if ( version_compare( $from_version, '2.3.0', '<' ) ) {
+			self::migrate_to_2_3_0();
+		}
 	}
 
 	/**
@@ -420,6 +425,105 @@ class PressPrimer_Quiz_Migrator {
 				)
 			);
 		}
+	}
+
+	/**
+	 * Migration to version 2.3.0
+	 *
+	 * Adds the v2.3 quiz columns: ma_scoring_mode (per-quiz override of the
+	 * multiple-answer scoring mode), display_settings_json (per-quiz defaults
+	 * for the 14 Start/Results display toggles), and max_answers_per_question
+	 * (cap on answer options shown per question per attempt). Each column
+	 * check is independent so the migration is safe to re-run for
+	 * partially-migrated installations.
+	 *
+	 * @since 2.3.0
+	 *
+	 * @return void
+	 */
+	private static function migrate_to_2_3_0() {
+		global $wpdb;
+
+		$table_name = $wpdb->prefix . 'ppq_quizzes';
+
+		// Check if ma_scoring_mode column exists
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		$column_exists = $wpdb->get_results(
+			$wpdb->prepare(
+				'SHOW COLUMNS FROM %i LIKE %s',
+				$table_name,
+				'ma_scoring_mode'
+			)
+		);
+
+		if ( empty( $column_exists ) ) {
+			// Add ma_scoring_mode column after login_message
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange
+			$wpdb->query(
+				$wpdb->prepare(
+					'ALTER TABLE %i ADD COLUMN ma_scoring_mode VARCHAR(32) DEFAULT NULL AFTER login_message',
+					$table_name
+				)
+			);
+		}
+
+		// Check if display_settings_json column exists
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		$column_exists = $wpdb->get_results(
+			$wpdb->prepare(
+				'SHOW COLUMNS FROM %i LIKE %s',
+				$table_name,
+				'display_settings_json'
+			)
+		);
+
+		if ( empty( $column_exists ) ) {
+			// Add display_settings_json column after ma_scoring_mode
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange
+			$wpdb->query(
+				$wpdb->prepare(
+					'ALTER TABLE %i ADD COLUMN display_settings_json TEXT DEFAULT NULL AFTER ma_scoring_mode',
+					$table_name
+				)
+			);
+		}
+
+		// Check if max_answers_per_question column exists
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		$column_exists = $wpdb->get_results(
+			$wpdb->prepare(
+				'SHOW COLUMNS FROM %i LIKE %s',
+				$table_name,
+				'max_answers_per_question'
+			)
+		);
+
+		if ( empty( $column_exists ) ) {
+			// Add max_answers_per_question column after display_settings_json
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange
+			$wpdb->query(
+				$wpdb->prepare(
+					'ALTER TABLE %i ADD COLUMN max_answers_per_question SMALLINT UNSIGNED DEFAULT NULL AFTER display_settings_json',
+					$table_name
+				)
+			);
+		}
+
+		// Pin every pre-2.3 quiz to right_minus_wrong. Under 2.2.x there was
+		// only one MA scoring behavior, equivalent to right_minus_wrong, so a
+		// NULL value here would otherwise resolve to the site default and
+		// silently rescore historic quizzes when an admin changes the default.
+		// The IS NULL guard makes this idempotent and a no-op for quizzes
+		// authored under 2.3 where the editor leaves the column NULL on
+		// purpose so they can inherit future site-default changes.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+		$wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET ma_scoring_mode = %s WHERE ma_scoring_mode IS NULL',
+				$table_name,
+				'right_minus_wrong'
+			)
+		);
 	}
 
 	/**

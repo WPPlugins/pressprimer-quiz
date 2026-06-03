@@ -71,6 +71,38 @@ class PressPrimer_Quiz_REST_Controller {
 			]
 		);
 
+		// Question image upload endpoint (v2.3 image support feature).
+		register_rest_route(
+			'ppq/v1',
+			'/questions/(?P<id>\d+)/upload-image',
+			[
+				[
+					'methods'             => WP_REST_Server::CREATABLE,
+					'callback'            => [ $this, 'upload_question_image' ],
+					'permission_callback' => [ $this, 'check_permission' ],
+				],
+			]
+		);
+
+		// Decoupled upload endpoint (since 2.3.0). Uploads an image to the
+		// media library without binding it to a specific question — ownership
+		// is registered at question save time via register_image_ownership.
+		// Lets the Question Editor's image button work on brand-new questions
+		// (where the question ID doesn't exist yet) without an auto-draft
+		// hack. The older `/questions/{id}/upload-image` is preserved for any
+		// integrator that depended on the upload-time ownership tagging.
+		register_rest_route(
+			'ppq/v1',
+			'/upload-image',
+			[
+				[
+					'methods'             => WP_REST_Server::CREATABLE,
+					'callback'            => [ $this, 'upload_image' ],
+					'permission_callback' => [ $this, 'check_permission' ],
+				],
+			]
+		);
+
 		// Taxonomies endpoints
 		register_rest_route(
 			'ppq/v1',
@@ -813,6 +845,28 @@ class PressPrimer_Quiz_REST_Controller {
 			$question->current_revision_id = $revision->id;
 			$question->save();
 
+			// Register image ownership for any `data-ppq-attachment-id`
+			// markers in the saved content. With the 2.3 decoupled upload
+			// endpoint, the /upload-image route creates attachments without
+			// binding them — this is where they get attached to the saved
+			// question. The helper is idempotent (skips attachment IDs that
+			// already own this question), so it's safe even when no new
+			// attachments were added.
+			$ownership_html = implode(
+				"\n",
+				array_merge(
+					array( $revision->stem ),
+					array_map(
+						static function ( $answer ) {
+							return isset( $answer['text'] ) ? (string) $answer['text'] : '';
+						},
+						$answers
+					),
+					array( $revision->feedback_correct, $revision->feedback_incorrect )
+				)
+			);
+			PressPrimer_Quiz_Question::register_image_ownership( $question->id, $ownership_html );
+
 			// Set taxonomies
 			if ( ! empty( $data['categories'] ) ) {
 				$question->set_categories( array_map( 'absint', $data['categories'] ) );
@@ -963,6 +1017,25 @@ class PressPrimer_Quiz_REST_Controller {
 				// Update question with new revision ID
 				$question->current_revision_id = $revision->id;
 				$question->save();
+
+				// Register image ownership for any `data-ppq-attachment-id`
+				// markers in the new revision (free 2.3 decoupled-upload
+				// flow). Same idempotent helper as create_question; only
+				// runs when a new revision was actually saved.
+				$ownership_html = implode(
+					"\n",
+					array_merge(
+						array( $revision->stem ),
+						array_map(
+							static function ( $answer ) {
+								return isset( $answer['text'] ) ? (string) $answer['text'] : '';
+							},
+							$answers
+						),
+						array( $revision->feedback_correct, $revision->feedback_incorrect )
+					)
+				);
+				PressPrimer_Quiz_Question::register_image_ownership( $question->id, $ownership_html );
 			}
 
 			// Update taxonomies
@@ -1004,6 +1077,330 @@ class PressPrimer_Quiz_REST_Controller {
 			$wpdb->query( 'ROLLBACK' );
 			return new WP_Error( 'update_failed', $e->getMessage(), [ 'status' => 500 ] );
 		}
+	}
+
+	/**
+	 * Upload an image to a question
+	 *
+	 * Accepts a single image file from the Question Editor's private upload
+	 * widget and runs it through the standard WordPress upload pipeline. The
+	 * resulting attachment is tagged with a non-unique `_ppq_question_id`
+	 * post meta row so its lifecycle can be refcounted against the question
+	 * (see PressPrimer_Quiz_Question::delete() and the question-duplicate
+	 * flow for cleanup).
+	 *
+	 * This endpoint deliberately does NOT use wp.media() or expose the
+	 * WordPress media library to the caller. Each upload creates a fresh
+	 * attachment that only the owning question references.
+	 *
+	 * @since 2.3.0
+	 *
+	 * @param WP_REST_Request $request Request object. URL param `id` is the question ID.
+	 * @return WP_REST_Response|WP_Error Image metadata on success, WP_Error on validation failure.
+	 */
+	public function upload_question_image( $request ) {
+		$question_id = absint( $request['id'] );
+
+		// Verify the question exists.
+		$question = PressPrimer_Quiz_Question::get( $question_id );
+		if ( ! $question ) {
+			return new WP_Error(
+				'invalid_question_id',
+				__( 'Question not found.', 'pressprimer-quiz' ),
+				array( 'status' => 404 )
+			);
+		}
+
+		// Ownership: same pattern used by update_quiz — managers bypass the
+		// owner check, everyone else must own the question.
+		if ( ! current_user_can( 'pressprimer_quiz_manage_all' ) && absint( $question->author_id ) !== get_current_user_id() ) {
+			return new WP_Error(
+				'insufficient_permissions',
+				__( 'You do not have permission to upload images to this question.', 'pressprimer-quiz' ),
+				array( 'status' => 403 )
+			);
+		}
+
+		// Validate $_FILES.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Permission check above; nonce handled by REST framework.
+		if ( empty( $_FILES['file'] ) || ! is_array( $_FILES['file'] ) ) {
+			return new WP_Error(
+				'missing_file',
+				__( 'No file was uploaded.', 'pressprimer-quiz' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing
+		$upload_error = isset( $_FILES['file']['error'] ) ? (int) $_FILES['file']['error'] : UPLOAD_ERR_NO_FILE;
+		if ( UPLOAD_ERR_OK !== $upload_error ) {
+			$status = ( UPLOAD_ERR_INI_SIZE === $upload_error || UPLOAD_ERR_FORM_SIZE === $upload_error ) ? 413 : 400;
+			return new WP_Error(
+				'upload_error',
+				__( 'Upload failed.', 'pressprimer-quiz' ),
+				array( 'status' => $status )
+			);
+		}
+
+		// Sanitize incoming file metadata early.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotValidated
+		$file_name = sanitize_file_name( wp_unslash( $_FILES['file']['name'] ?? '' ) );
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotValidated
+		$file_size = isset( $_FILES['file']['size'] ) ? absint( $_FILES['file']['size'] ) : 0;
+		// tmp_name is a PHP-generated server path, not user-controlled content; passing it through wp_check_filetype_and_ext() below validates the actual file contents.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotValidated,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		$file_tmp = isset( $_FILES['file']['tmp_name'] ) ? wp_unslash( $_FILES['file']['tmp_name'] ) : '';
+
+		// Enforce the size cap (default 8 MB, filterable).
+		$max_size = (int) apply_filters( 'pressprimer_quiz_image_upload_max_size', 8 * 1024 * 1024 );
+		if ( $file_size > $max_size ) {
+			return new WP_Error(
+				'file_too_large',
+				sprintf(
+					/* translators: %s: maximum file size in MB */
+					__( 'File too large. Maximum allowed: %s MB.', 'pressprimer-quiz' ),
+					number_format_i18n( $max_size / ( 1024 * 1024 ), 1 )
+				),
+				array( 'status' => 413 )
+			);
+		}
+
+		// MIME whitelist. SVG is excluded by default — see security note in
+		// docs/versions/v2.x/v2.3/features/005-image-support.md.
+		$allowed_mimes = (array) apply_filters(
+			'pressprimer_quiz_image_upload_allowed_mimes',
+			array( 'image/jpeg', 'image/png', 'image/gif', 'image/webp' )
+		);
+
+		// Build an extension → mime map for the wp_handle_upload overrides
+		// from the (possibly filtered) allowed mime set.
+		$ext_to_mime  = array();
+		$mime_ext_map = array(
+			'image/jpeg' => 'jpg|jpeg|jpe',
+			'image/png'  => 'png',
+			'image/gif'  => 'gif',
+			'image/webp' => 'webp',
+		);
+		foreach ( $allowed_mimes as $mime ) {
+			if ( isset( $mime_ext_map[ $mime ] ) ) {
+				$ext_to_mime[ $mime_ext_map[ $mime ] ] = $mime;
+			}
+		}
+
+		// Verify the actual file contents match an allowed image MIME.
+		// wp_check_filetype_and_ext inspects the file (via finfo) and rejects
+		// extension/MIME spoofing.
+		$detected = wp_check_filetype_and_ext( $file_tmp, $file_name, $ext_to_mime );
+		if ( empty( $detected['type'] ) || ! in_array( $detected['type'], $allowed_mimes, true ) ) {
+			return new WP_Error(
+				'unsupported_mime_type',
+				__( 'Unsupported file type. Allowed: JPG, PNG, GIF, WebP.', 'pressprimer-quiz' ),
+				array( 'status' => 415 )
+			);
+		}
+
+		// Load the WP upload pipeline (not auto-loaded on REST requests).
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		require_once ABSPATH . 'wp-admin/includes/image.php';
+		require_once ABSPATH . 'wp-admin/includes/media.php';
+
+		// Run the upload. test_form=false because REST is not a classic form.
+		$overrides = array(
+			'test_form' => false,
+			'mimes'     => $ext_to_mime,
+		);
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotValidated
+		$upload = wp_handle_upload( $_FILES['file'], $overrides );
+
+		if ( ! empty( $upload['error'] ) ) {
+			return new WP_Error(
+				'upload_failed',
+				$upload['error'],
+				array( 'status' => 500 )
+			);
+		}
+
+		// Insert the attachment record.
+		$attachment_id = wp_insert_attachment(
+			array(
+				'post_mime_type' => $upload['type'],
+				'post_title'     => sanitize_file_name( pathinfo( $upload['file'], PATHINFO_FILENAME ) ),
+				'post_content'   => '',
+				'post_status'    => 'inherit',
+			),
+			$upload['file']
+		);
+
+		if ( is_wp_error( $attachment_id ) ) {
+			return $attachment_id;
+		}
+
+		// Generate image metadata (sizes, etc.).
+		$attachment_metadata = wp_generate_attachment_metadata( $attachment_id, $upload['file'] );
+		wp_update_attachment_metadata( $attachment_id, $attachment_metadata );
+
+		// Tag for refcount cleanup. Use add_post_meta (not update_post_meta)
+		// so duplicating a question can add a SECOND row referencing the
+		// same attachment without overwriting the original ownership.
+		add_post_meta( $attachment_id, '_ppq_question_id', $question_id );
+
+		return new WP_REST_Response(
+			array(
+				'id'     => (int) $attachment_id,
+				'url'    => wp_get_attachment_url( $attachment_id ),
+				'alt'    => '',
+				'width'  => isset( $attachment_metadata['width'] ) ? (int) $attachment_metadata['width'] : 0,
+				'height' => isset( $attachment_metadata['height'] ) ? (int) $attachment_metadata['height'] : 0,
+			),
+			200
+		);
+	}
+
+	/**
+	 * Upload an image without binding to a specific question
+	 *
+	 * Decoupled counterpart to upload_question_image(). Runs the same upload
+	 * pipeline (size, MIME, content-type validation, wp_handle_upload,
+	 * attachment insert) but does not tag the new attachment with
+	 * `_ppq_question_id` — ownership is registered at question save time
+	 * via PressPrimer_Quiz_Question::register_image_ownership, scanning the
+	 * saved stem/answers/feedback for `data-ppq-attachment-id` markers.
+	 *
+	 * This lets the Question Editor's image button work on a brand-new
+	 * question that doesn't have an ID yet, with no auto-draft hack.
+	 *
+	 * @since 2.3.0
+	 *
+	 * @param WP_REST_Request $request Request object.
+	 * @return WP_REST_Response|WP_Error Image metadata on success, WP_Error on validation failure.
+	 */
+	public function upload_image( $request ) {
+		unset( $request );
+
+		// Validate $_FILES.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- Permission check on the route; nonce handled by REST framework.
+		if ( empty( $_FILES['file'] ) || ! is_array( $_FILES['file'] ) ) {
+			return new WP_Error(
+				'missing_file',
+				__( 'No file was uploaded.', 'pressprimer-quiz' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing
+		$upload_error = isset( $_FILES['file']['error'] ) ? (int) $_FILES['file']['error'] : UPLOAD_ERR_NO_FILE;
+		if ( UPLOAD_ERR_OK !== $upload_error ) {
+			$status = ( UPLOAD_ERR_INI_SIZE === $upload_error || UPLOAD_ERR_FORM_SIZE === $upload_error ) ? 413 : 400;
+			return new WP_Error(
+				'upload_error',
+				__( 'Upload failed.', 'pressprimer-quiz' ),
+				array( 'status' => $status )
+			);
+		}
+
+		// Sanitize incoming file metadata early.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotValidated
+		$file_name = sanitize_file_name( wp_unslash( $_FILES['file']['name'] ?? '' ) );
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotValidated
+		$file_size = isset( $_FILES['file']['size'] ) ? absint( $_FILES['file']['size'] ) : 0;
+		// tmp_name is a PHP-generated server path, not user-controlled content; passing it through wp_check_filetype_and_ext() below validates the actual file contents.
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotValidated,WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		$file_tmp = isset( $_FILES['file']['tmp_name'] ) ? wp_unslash( $_FILES['file']['tmp_name'] ) : '';
+
+		// Enforce the size cap (default 8 MB, filterable).
+		$max_size = (int) apply_filters( 'pressprimer_quiz_image_upload_max_size', 8 * 1024 * 1024 );
+		if ( $file_size > $max_size ) {
+			return new WP_Error(
+				'file_too_large',
+				sprintf(
+					/* translators: %s: maximum file size in MB */
+					__( 'File too large. Maximum allowed: %s MB.', 'pressprimer-quiz' ),
+					number_format_i18n( $max_size / ( 1024 * 1024 ), 1 )
+				),
+				array( 'status' => 413 )
+			);
+		}
+
+		// MIME whitelist.
+		$allowed_mimes = (array) apply_filters(
+			'pressprimer_quiz_image_upload_allowed_mimes',
+			array( 'image/jpeg', 'image/png', 'image/gif', 'image/webp' )
+		);
+
+		$ext_to_mime  = array();
+		$mime_ext_map = array(
+			'image/jpeg' => 'jpg|jpeg|jpe',
+			'image/png'  => 'png',
+			'image/gif'  => 'gif',
+			'image/webp' => 'webp',
+		);
+		foreach ( $allowed_mimes as $mime ) {
+			if ( isset( $mime_ext_map[ $mime ] ) ) {
+				$ext_to_mime[ $mime_ext_map[ $mime ] ] = $mime;
+			}
+		}
+
+		$detected = wp_check_filetype_and_ext( $file_tmp, $file_name, $ext_to_mime );
+		if ( empty( $detected['type'] ) || ! in_array( $detected['type'], $allowed_mimes, true ) ) {
+			return new WP_Error(
+				'unsupported_mime_type',
+				__( 'Unsupported file type. Allowed: JPG, PNG, GIF, WebP.', 'pressprimer-quiz' ),
+				array( 'status' => 415 )
+			);
+		}
+
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		require_once ABSPATH . 'wp-admin/includes/image.php';
+		require_once ABSPATH . 'wp-admin/includes/media.php';
+
+		$overrides = array(
+			'test_form' => false,
+			'mimes'     => $ext_to_mime,
+		);
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput.InputNotValidated
+		$upload = wp_handle_upload( $_FILES['file'], $overrides );
+
+		if ( ! empty( $upload['error'] ) ) {
+			return new WP_Error(
+				'upload_failed',
+				$upload['error'],
+				array( 'status' => 500 )
+			);
+		}
+
+		$attachment_id = wp_insert_attachment(
+			array(
+				'post_mime_type' => $upload['type'],
+				'post_title'     => sanitize_file_name( pathinfo( $upload['file'], PATHINFO_FILENAME ) ),
+				'post_content'   => '',
+				'post_status'    => 'inherit',
+			),
+			$upload['file']
+		);
+
+		if ( is_wp_error( $attachment_id ) ) {
+			return $attachment_id;
+		}
+
+		$attachment_metadata = wp_generate_attachment_metadata( $attachment_id, $upload['file'] );
+		wp_update_attachment_metadata( $attachment_id, $attachment_metadata );
+
+		// No _ppq_question_id tagging here — ownership is registered at
+		// question save time by the create_question / update_question
+		// handlers calling register_image_ownership.
+
+		return new WP_REST_Response(
+			array(
+				'id'     => (int) $attachment_id,
+				'url'    => wp_get_attachment_url( $attachment_id ),
+				'alt'    => '',
+				'width'  => isset( $attachment_metadata['width'] ) ? (int) $attachment_metadata['width'] : 0,
+				'height' => isset( $attachment_metadata['height'] ) ? (int) $attachment_metadata['height'] : 0,
+			),
+			200
+		);
 	}
 
 	/**
@@ -1434,6 +1831,223 @@ class PressPrimer_Quiz_REST_Controller {
 	}
 
 	/**
+	 * Sanitize a submitted max_answers_per_question value
+	 *
+	 * Accepts null/empty (meaning "show all answers"), or an integer in the
+	 * range [2, 8]. The upper bound matches the per-question answer-option
+	 * limit enforced by the Question editor (8 for MC/MA, 2 for true/false).
+	 * Out-of-range integers and non-numeric strings return a WP_Error with
+	 * HTTP 400 so the caller can short-circuit before any database
+	 * transaction opens.
+	 *
+	 * @since 2.3.0
+	 *
+	 * @param mixed $value Raw value from the request body.
+	 * @return int|null|WP_Error Integer 2-8, NULL for "show all", or WP_Error on out-of-range input.
+	 */
+	private function sanitize_max_answers_per_question( $value ) {
+		if ( null === $value || '' === $value ) {
+			return null;
+		}
+
+		if ( ! is_numeric( $value ) ) {
+			return new WP_Error(
+				'invalid_max_answers_per_question',
+				__( 'max_answers_per_question must be an integer between 2 and 8, or null.', 'pressprimer-quiz' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		$intval = (int) $value;
+		if ( $intval < 2 || $intval > 8 ) {
+			return new WP_Error(
+				'invalid_max_answers_per_question',
+				__( 'max_answers_per_question must be between 2 and 8.', 'pressprimer-quiz' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		return $intval;
+	}
+
+	/**
+	 * Compute informational warnings for the random distractor cap
+	 *
+	 * Returns a list of human-readable warning strings the REST client can
+	 * surface to the quiz author. None of these block the save. The cap is
+	 * only inspected for fixed-mode quizzes, where the assigned questions
+	 * are statically known; dynamic quizzes generate their question set at
+	 * attempt time and have no static "question list" to warn against.
+	 *
+	 * @since 2.3.0
+	 *
+	 * @param PressPrimer_Quiz_Quiz $quiz Quiz to inspect after save.
+	 * @return string[] Zero or more warning messages.
+	 */
+	private function compute_max_answers_warnings( $quiz ) {
+		$warnings = array();
+
+		if ( empty( $quiz->max_answers_per_question ) ) {
+			return $warnings;
+		}
+
+		if ( 'fixed' !== $quiz->generation_mode ) {
+			return $warnings;
+		}
+
+		$cap                            = (int) $quiz->max_answers_per_question;
+		$items                          = $quiz->get_items();
+		$any_question_exceeds_cap_total = false;
+
+		foreach ( $items as $item ) {
+			$question = PressPrimer_Quiz_Question::get( $item->question_id );
+			if ( ! $question ) {
+				continue;
+			}
+
+			$revision = $question->get_current_revision();
+			if ( ! $revision ) {
+				continue;
+			}
+
+			$answers = $revision->get_answers();
+			$total   = is_array( $answers ) ? count( $answers ) : 0;
+			$correct = 0;
+			if ( is_array( $answers ) ) {
+				foreach ( $answers as $answer ) {
+					if ( ! empty( $answer['is_correct'] ) ) {
+						++$correct;
+					}
+				}
+			}
+
+			if ( $total > $cap ) {
+				$any_question_exceeds_cap_total = true;
+			}
+
+			if ( $correct > $cap ) {
+				$stem         = is_object( $revision ) && ! empty( $revision->stem ) ? wp_strip_all_tags( $revision->stem ) : '';
+				$stem_preview = '' !== $stem ? mb_substr( $stem, 0, 60 ) : __( '(untitled)', 'pressprimer-quiz' );
+
+				$warnings[] = sprintf(
+					/* translators: 1: question stem preview, 2: number of correct answers, 3: configured cap */
+					__( 'Question "%1$s" has %2$d correct answers, more than your cap of %3$d. All correct answers will be shown for that question.', 'pressprimer-quiz' ),
+					$stem_preview,
+					(int) $correct,
+					$cap
+				);
+			}
+		}
+
+		if ( ! empty( $items ) && ! $any_question_exceeds_cap_total ) {
+			$warnings[] = sprintf(
+				/* translators: %d: configured cap */
+				__( 'No questions in this quiz have more than %d answers. This setting will not affect anything until you add a question with more options.', 'pressprimer-quiz' ),
+				$cap
+			);
+		}
+
+		return $warnings;
+	}
+
+	/**
+	 * Sanitize a submitted display_settings payload
+	 *
+	 * Accepts an object or associative array whose keys are a subset of the
+	 * 14 display option keys. Returns a clean array of (string => bool)
+	 * pairs ready to pass to PressPrimer_Quiz_Quiz::set_display_settings(),
+	 * or a WP_Error with HTTP 400 if the payload contains any unknown key.
+	 *
+	 * Strict validation lives here so REST clients see a clear error rather
+	 * than the silent key-drop the model's setter performs.
+	 *
+	 * @since 2.3.0
+	 *
+	 * @param mixed $value Raw value from the request body.
+	 * @return array|WP_Error Sanitized map of display keys → booleans, or WP_Error on unknown key.
+	 */
+	private function sanitize_display_settings( $value ) {
+		// An object cast (or empty array) means "clear all per-quiz defaults."
+		if ( null === $value || '' === $value ) {
+			return array();
+		}
+
+		if ( ! is_array( $value ) && ! is_object( $value ) ) {
+			return new WP_Error(
+				'invalid_display_settings',
+				__( 'display_settings must be an object.', 'pressprimer-quiz' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		$payload      = (array) $value;
+		$allowed_keys = array(
+			'show_description',
+			'show_question_count',
+			'show_quiz_type',
+			'show_time_limit',
+			'show_pass_percentage',
+			'show_attempt_count',
+			'show_attempt_history',
+			'show_score',
+			'show_pass_fail',
+			'show_time_spent',
+			'show_average',
+			'show_category_breakdown',
+			'show_question_review',
+			'show_retake_button',
+		);
+
+		$sanitized = array();
+		foreach ( $payload as $key => $val ) {
+			if ( ! is_string( $key ) || ! in_array( $key, $allowed_keys, true ) ) {
+				return new WP_Error(
+					'invalid_display_key',
+					sprintf(
+						/* translators: %s: invalid display option key */
+						__( 'Unknown display option key: %s', 'pressprimer-quiz' ),
+						is_scalar( $key ) ? (string) $key : '(non-string)'
+					),
+					array( 'status' => 400 )
+				);
+			}
+			$sanitized[ $key ] = rest_sanitize_boolean( $val );
+		}
+
+		return $sanitized;
+	}
+
+	/**
+	 * Sanitize a submitted ma_scoring_mode value
+	 *
+	 * Empty, null, or absent inputs map to NULL (meaning "use site default").
+	 * Whitelisted strings pass through unchanged. Any other value returns a
+	 * WP_Error with HTTP 400 so the caller can short-circuit the save.
+	 *
+	 * @since 2.3.0
+	 *
+	 * @param mixed $value Raw value from the request body.
+	 * @return string|null|WP_Error Sanitized mode, NULL for site default, or WP_Error on invalid input.
+	 */
+	private function sanitize_ma_scoring_mode( $value ) {
+		if ( null === $value || '' === $value ) {
+			return null;
+		}
+
+		$allowed_modes = array( 'right_minus_wrong', 'proportional', 'partial_no_wrong', 'all_or_nothing' );
+
+		if ( is_string( $value ) && in_array( $value, $allowed_modes, true ) ) {
+			return $value;
+		}
+
+		return new WP_Error(
+			'invalid_scoring_mode',
+			__( 'Invalid scoring mode. Allowed values: right_minus_wrong, proportional, partial_no_wrong, all_or_nothing.', 'pressprimer-quiz' ),
+			array( 'status' => 400 )
+		);
+	}
+
+	/**
 	 * Get single quiz
 	 *
 	 * @since 1.0.0
@@ -1455,38 +2069,42 @@ class PressPrimer_Quiz_REST_Controller {
 		}
 
 		$data = [
-			'id'                    => $quiz->id,
-			'title'                 => $quiz->title,
-			'description'           => $quiz->description,
-			'featured_image_id'     => $quiz->featured_image_id,
-			'status'                => $quiz->status,
-			'mode'                  => $quiz->mode,
-			'time_limit_seconds'    => $quiz->time_limit_seconds,
-			'pass_percent'          => $quiz->pass_percent,
-			'allow_skip'            => $quiz->allow_skip,
-			'allow_backward'        => $quiz->allow_backward,
-			'allow_resume'          => $quiz->allow_resume,
-			'max_attempts'          => $quiz->max_attempts,
-			'attempt_delay_minutes' => $quiz->attempt_delay_minutes,
-			'randomize_questions'   => $quiz->randomize_questions,
-			'randomize_answers'     => $quiz->randomize_answers,
-			'page_mode'             => $quiz->page_mode,
-			'questions_per_page'    => $quiz->questions_per_page,
-			'show_answers'          => $quiz->show_answers,
-			'enable_confidence'     => $quiz->enable_confidence,
-			'show_points'           => (bool) $quiz->show_points,
-			'theme'                 => $quiz->theme,
-			'display_density'       => $quiz->display_density,
-			'theme_settings_json'   => $quiz->theme_settings_json,
-			'band_feedback_json'    => $quiz->band_feedback_json,
-			'generation_mode'       => $quiz->generation_mode,
-			'access_mode'           => $quiz->access_mode,
-			'login_message'         => $quiz->login_message,
-			'pool_enabled'          => (bool) $quiz->pool_enabled,
-			'max_questions'         => $quiz->max_questions ? (int) $quiz->max_questions : null,
-			'pool_size'             => $quiz->get_pool_size()['count'],
-			'enable_sr'             => (bool) $quiz->enable_sr,
-			'is_review_quiz'        => (bool) $quiz->is_review_quiz,
+			'id'                       => $quiz->id,
+			'title'                    => $quiz->title,
+			'description'              => $quiz->description,
+			'featured_image_id'        => $quiz->featured_image_id,
+			'status'                   => $quiz->status,
+			'mode'                     => $quiz->mode,
+			'time_limit_seconds'       => $quiz->time_limit_seconds,
+			'pass_percent'             => $quiz->pass_percent,
+			'allow_skip'               => $quiz->allow_skip,
+			'allow_backward'           => $quiz->allow_backward,
+			'allow_resume'             => $quiz->allow_resume,
+			'max_attempts'             => $quiz->max_attempts,
+			'attempt_delay_minutes'    => $quiz->attempt_delay_minutes,
+			'randomize_questions'      => $quiz->randomize_questions,
+			'randomize_answers'        => $quiz->randomize_answers,
+			'page_mode'                => $quiz->page_mode,
+			'questions_per_page'       => $quiz->questions_per_page,
+			'show_answers'             => $quiz->show_answers,
+			'enable_confidence'        => $quiz->enable_confidence,
+			'show_points'              => (bool) $quiz->show_points,
+			'theme'                    => $quiz->theme,
+			'display_density'          => $quiz->display_density,
+			'theme_settings_json'      => $quiz->theme_settings_json,
+			'band_feedback_json'       => $quiz->band_feedback_json,
+			'generation_mode'          => $quiz->generation_mode,
+			'access_mode'              => $quiz->access_mode,
+			'login_message'            => $quiz->login_message,
+			'pool_enabled'             => (bool) $quiz->pool_enabled,
+			'max_questions'            => $quiz->max_questions ? (int) $quiz->max_questions : null,
+			'pool_size'                => $quiz->get_pool_size()['count'],
+			'enable_sr'                => (bool) $quiz->enable_sr,
+			'is_review_quiz'           => (bool) $quiz->is_review_quiz,
+			'ma_scoring_mode'          => $quiz->ma_scoring_mode,
+			// Cast to object so an empty sparse map serializes as {} rather than [].
+			'display_settings'         => (object) $quiz->get_display_settings(),
+			'max_answers_per_question' => $quiz->max_answers_per_question ? (int) $quiz->max_answers_per_question : null,
 		];
 
 		return new WP_REST_Response( $data, 200 );
@@ -1503,6 +2121,29 @@ class PressPrimer_Quiz_REST_Controller {
 	public function create_quiz( $request ) {
 		$data = $request->get_json_params();
 
+		// Validate ma_scoring_mode: empty/null/absent → NULL ("use site default"),
+		// whitelisted string → accepted, anything else → 400.
+		$ma_scoring_mode = $this->sanitize_ma_scoring_mode( $data['ma_scoring_mode'] ?? null );
+		if ( is_wp_error( $ma_scoring_mode ) ) {
+			return $ma_scoring_mode;
+		}
+
+		// Validate display_settings: object with keys from the 14-key whitelist.
+		// Unknown keys short-circuit with HTTP 400 invalid_display_key.
+		$display_settings = null;
+		if ( array_key_exists( 'display_settings', $data ) ) {
+			$display_settings = $this->sanitize_display_settings( $data['display_settings'] );
+			if ( is_wp_error( $display_settings ) ) {
+				return $display_settings;
+			}
+		}
+
+		// Validate max_answers_per_question: integer 2-20 or null.
+		$max_answers_per_question = $this->sanitize_max_answers_per_question( $data['max_answers_per_question'] ?? null );
+		if ( is_wp_error( $max_answers_per_question ) ) {
+			return $max_answers_per_question;
+		}
+
 		global $wpdb;
 		$wpdb->query( 'START TRANSACTION' );
 
@@ -1510,38 +2151,40 @@ class PressPrimer_Quiz_REST_Controller {
 			// Create quiz
 			$quiz_id = PressPrimer_Quiz_Quiz::create(
 				[
-					'uuid'                  => wp_generate_uuid4(),
-					'title'                 => sanitize_text_field( $data['title'] ),
-					'description'           => wp_kses_post( $data['description'] ?? '' ),
-					'featured_image_id'     => absint( $data['featured_image_id'] ?? 0 ),
-					'owner_id'              => get_current_user_id(),
-					'status'                => sanitize_key( $data['status'] ?? 'draft' ),
-					'mode'                  => sanitize_key( $data['mode'] ?? 'tutorial' ),
-					'time_limit_seconds'    => ! empty( $data['time_limit_seconds'] ) ? absint( $data['time_limit_seconds'] ) : null,
-					'pass_percent'          => floatval( $data['pass_percent'] ?? 70 ),
-					'allow_skip'            => ! empty( $data['allow_skip'] ),
-					'allow_backward'        => ! empty( $data['allow_backward'] ),
-					'allow_resume'          => ! empty( $data['allow_resume'] ),
-					'max_attempts'          => ! empty( $data['max_attempts'] ) ? absint( $data['max_attempts'] ) : null,
-					'attempt_delay_minutes' => absint( $data['attempt_delay_minutes'] ?? 0 ),
-					'randomize_questions'   => ! empty( $data['randomize_questions'] ),
-					'randomize_answers'     => ! empty( $data['randomize_answers'] ),
-					'page_mode'             => sanitize_key( $data['page_mode'] ?? 'single' ),
-					'questions_per_page'    => absint( $data['questions_per_page'] ?? 1 ),
-					'show_answers'          => sanitize_key( $data['show_answers'] ?? 'after_submit' ),
-					'enable_confidence'     => ! empty( $data['enable_confidence'] ),
-					'show_points'           => ! empty( $data['show_points'] ),
-					'theme'                 => sanitize_key( $data['theme'] ?? 'default' ),
-					'display_density'       => sanitize_key( $data['display_density'] ?? 'default' ),
-					'theme_settings_json'   => $data['theme_settings_json'] ?? null,
-					'band_feedback_json'    => $data['band_feedback_json'] ?? null,
-					'generation_mode'       => sanitize_key( $data['generation_mode'] ?? 'fixed' ),
-					'access_mode'           => sanitize_key( $data['access_mode'] ?? 'default' ),
-					'login_message'         => wp_kses_post( $data['login_message'] ?? '' ),
-					'pool_enabled'          => ! empty( $data['pool_enabled'] ),
-					'max_questions'         => isset( $data['max_questions'] ) && '' !== $data['max_questions'] && null !== $data['max_questions'] ? absint( $data['max_questions'] ) : null,
-					'enable_sr'             => ! empty( $data['enable_sr'] ),
-					'is_review_quiz'        => ! empty( $data['is_review_quiz'] ),
+					'uuid'                     => wp_generate_uuid4(),
+					'title'                    => sanitize_text_field( $data['title'] ),
+					'description'              => wp_kses_post( $data['description'] ?? '' ),
+					'featured_image_id'        => absint( $data['featured_image_id'] ?? 0 ),
+					'owner_id'                 => get_current_user_id(),
+					'status'                   => sanitize_key( $data['status'] ?? 'draft' ),
+					'mode'                     => sanitize_key( $data['mode'] ?? 'tutorial' ),
+					'time_limit_seconds'       => ! empty( $data['time_limit_seconds'] ) ? absint( $data['time_limit_seconds'] ) : null,
+					'pass_percent'             => floatval( $data['pass_percent'] ?? 70 ),
+					'allow_skip'               => ! empty( $data['allow_skip'] ),
+					'allow_backward'           => ! empty( $data['allow_backward'] ),
+					'allow_resume'             => ! empty( $data['allow_resume'] ),
+					'max_attempts'             => ! empty( $data['max_attempts'] ) ? absint( $data['max_attempts'] ) : null,
+					'attempt_delay_minutes'    => absint( $data['attempt_delay_minutes'] ?? 0 ),
+					'randomize_questions'      => ! empty( $data['randomize_questions'] ),
+					'randomize_answers'        => ! empty( $data['randomize_answers'] ),
+					'page_mode'                => sanitize_key( $data['page_mode'] ?? 'single' ),
+					'questions_per_page'       => absint( $data['questions_per_page'] ?? 1 ),
+					'show_answers'             => sanitize_key( $data['show_answers'] ?? 'after_submit' ),
+					'enable_confidence'        => ! empty( $data['enable_confidence'] ),
+					'show_points'              => ! empty( $data['show_points'] ),
+					'theme'                    => sanitize_key( $data['theme'] ?? 'default' ),
+					'display_density'          => sanitize_key( $data['display_density'] ?? 'default' ),
+					'theme_settings_json'      => $data['theme_settings_json'] ?? null,
+					'band_feedback_json'       => $data['band_feedback_json'] ?? null,
+					'generation_mode'          => sanitize_key( $data['generation_mode'] ?? 'fixed' ),
+					'access_mode'              => sanitize_key( $data['access_mode'] ?? 'default' ),
+					'login_message'            => wp_kses_post( $data['login_message'] ?? '' ),
+					'pool_enabled'             => ! empty( $data['pool_enabled'] ),
+					'max_questions'            => isset( $data['max_questions'] ) && '' !== $data['max_questions'] && null !== $data['max_questions'] ? absint( $data['max_questions'] ) : null,
+					'enable_sr'                => ! empty( $data['enable_sr'] ),
+					'is_review_quiz'           => ! empty( $data['is_review_quiz'] ),
+					'ma_scoring_mode'          => $ma_scoring_mode,
+					'max_answers_per_question' => $max_answers_per_question,
 				]
 			);
 
@@ -1549,8 +2192,16 @@ class PressPrimer_Quiz_REST_Controller {
 				throw new Exception( $quiz_id->get_error_message() );
 			}
 
-			// Validate max_questions against pool size.
+			// Persist display_settings via the model setter using the
+			// pre-validated payload from sanitize_display_settings() above.
 			$quiz = PressPrimer_Quiz_Quiz::get( $quiz_id );
+
+			if ( $quiz && null !== $display_settings ) {
+				$quiz->set_display_settings( $display_settings );
+				$quiz->save();
+			}
+
+			// Validate max_questions against pool size.
 
 			if ( $quiz && $quiz->pool_enabled && $quiz->max_questions ) {
 				$pool_size = $quiz->get_pool_size();
@@ -1579,7 +2230,13 @@ class PressPrimer_Quiz_REST_Controller {
 				PressPrimer_Quiz_Statistics_Service::clear_dashboard_cache();
 			}
 
-			return new WP_REST_Response( [ 'id' => $quiz_id ], 201 );
+			return new WP_REST_Response(
+				array(
+					'id'       => $quiz_id,
+					'warnings' => $quiz ? $this->compute_max_answers_warnings( $quiz ) : array(),
+				),
+				201
+			);
 
 		} catch ( Exception $e ) {
 			$wpdb->query( 'ROLLBACK' );
@@ -1610,41 +2267,72 @@ class PressPrimer_Quiz_REST_Controller {
 			return new WP_Error( 'forbidden', __( 'You do not have permission.', 'pressprimer-quiz' ), [ 'status' => 403 ] );
 		}
 
+		// Validate ma_scoring_mode: empty/null/absent → NULL ("use site default"),
+		// whitelisted string → accepted, anything else → 400.
+		$ma_scoring_mode = $this->sanitize_ma_scoring_mode( $data['ma_scoring_mode'] ?? null );
+		if ( is_wp_error( $ma_scoring_mode ) ) {
+			return $ma_scoring_mode;
+		}
+
+		// Validate display_settings: object with keys from the 14-key whitelist.
+		// Unknown keys short-circuit with HTTP 400 invalid_display_key.
+		$display_settings = null;
+		if ( array_key_exists( 'display_settings', $data ) ) {
+			$display_settings = $this->sanitize_display_settings( $data['display_settings'] );
+			if ( is_wp_error( $display_settings ) ) {
+				return $display_settings;
+			}
+		}
+
+		// Validate max_answers_per_question: integer 2-20 or null.
+		$max_answers_per_question = $this->sanitize_max_answers_per_question( $data['max_answers_per_question'] ?? null );
+		if ( is_wp_error( $max_answers_per_question ) ) {
+			return $max_answers_per_question;
+		}
+
 		global $wpdb;
 		$wpdb->query( 'START TRANSACTION' );
 
 		try {
 			// Update quiz fields
-			$quiz->title                 = sanitize_text_field( $data['title'] );
-			$quiz->description           = wp_kses_post( $data['description'] ?? '' );
-			$quiz->featured_image_id     = absint( $data['featured_image_id'] ?? 0 );
-			$quiz->status                = sanitize_key( $data['status'] ?? 'draft' );
-			$quiz->mode                  = sanitize_key( $data['mode'] ?? 'tutorial' );
-			$quiz->time_limit_seconds    = ! empty( $data['time_limit_seconds'] ) ? absint( $data['time_limit_seconds'] ) : null;
-			$quiz->pass_percent          = floatval( $data['pass_percent'] ?? 70 );
-			$quiz->allow_skip            = ! empty( $data['allow_skip'] );
-			$quiz->allow_backward        = ! empty( $data['allow_backward'] );
-			$quiz->allow_resume          = ! empty( $data['allow_resume'] );
-			$quiz->max_attempts          = ! empty( $data['max_attempts'] ) ? absint( $data['max_attempts'] ) : null;
-			$quiz->attempt_delay_minutes = absint( $data['attempt_delay_minutes'] ?? 0 );
-			$quiz->randomize_questions   = ! empty( $data['randomize_questions'] );
-			$quiz->randomize_answers     = ! empty( $data['randomize_answers'] );
-			$quiz->page_mode             = sanitize_key( $data['page_mode'] ?? 'single' );
-			$quiz->questions_per_page    = absint( $data['questions_per_page'] ?? 1 );
-			$quiz->show_answers          = sanitize_key( $data['show_answers'] ?? 'after_submit' );
-			$quiz->enable_confidence     = ! empty( $data['enable_confidence'] );
-			$quiz->show_points           = ! empty( $data['show_points'] );
-			$quiz->theme                 = sanitize_key( $data['theme'] ?? 'default' );
-			$quiz->display_density       = sanitize_key( $data['display_density'] ?? 'default' );
-			$quiz->theme_settings_json   = $data['theme_settings_json'] ?? null;
-			$quiz->band_feedback_json    = $data['band_feedback_json'] ?? null;
-			$quiz->generation_mode       = sanitize_key( $data['generation_mode'] ?? 'fixed' );
-			$quiz->access_mode           = sanitize_key( $data['access_mode'] ?? 'default' );
-			$quiz->login_message         = wp_kses_post( $data['login_message'] ?? '' );
-			$quiz->pool_enabled          = ! empty( $data['pool_enabled'] );
-			$quiz->max_questions         = isset( $data['max_questions'] ) && '' !== $data['max_questions'] && null !== $data['max_questions'] ? absint( $data['max_questions'] ) : null;
-			$quiz->enable_sr             = ! empty( $data['enable_sr'] );
-			$quiz->is_review_quiz        = ! empty( $data['is_review_quiz'] );
+			$quiz->title                    = sanitize_text_field( $data['title'] );
+			$quiz->description              = wp_kses_post( $data['description'] ?? '' );
+			$quiz->featured_image_id        = absint( $data['featured_image_id'] ?? 0 );
+			$quiz->status                   = sanitize_key( $data['status'] ?? 'draft' );
+			$quiz->mode                     = sanitize_key( $data['mode'] ?? 'tutorial' );
+			$quiz->time_limit_seconds       = ! empty( $data['time_limit_seconds'] ) ? absint( $data['time_limit_seconds'] ) : null;
+			$quiz->pass_percent             = floatval( $data['pass_percent'] ?? 70 );
+			$quiz->allow_skip               = ! empty( $data['allow_skip'] );
+			$quiz->allow_backward           = ! empty( $data['allow_backward'] );
+			$quiz->allow_resume             = ! empty( $data['allow_resume'] );
+			$quiz->max_attempts             = ! empty( $data['max_attempts'] ) ? absint( $data['max_attempts'] ) : null;
+			$quiz->attempt_delay_minutes    = absint( $data['attempt_delay_minutes'] ?? 0 );
+			$quiz->randomize_questions      = ! empty( $data['randomize_questions'] );
+			$quiz->randomize_answers        = ! empty( $data['randomize_answers'] );
+			$quiz->page_mode                = sanitize_key( $data['page_mode'] ?? 'single' );
+			$quiz->questions_per_page       = absint( $data['questions_per_page'] ?? 1 );
+			$quiz->show_answers             = sanitize_key( $data['show_answers'] ?? 'after_submit' );
+			$quiz->enable_confidence        = ! empty( $data['enable_confidence'] );
+			$quiz->show_points              = ! empty( $data['show_points'] );
+			$quiz->theme                    = sanitize_key( $data['theme'] ?? 'default' );
+			$quiz->display_density          = sanitize_key( $data['display_density'] ?? 'default' );
+			$quiz->theme_settings_json      = $data['theme_settings_json'] ?? null;
+			$quiz->band_feedback_json       = $data['band_feedback_json'] ?? null;
+			$quiz->generation_mode          = sanitize_key( $data['generation_mode'] ?? 'fixed' );
+			$quiz->access_mode              = sanitize_key( $data['access_mode'] ?? 'default' );
+			$quiz->login_message            = wp_kses_post( $data['login_message'] ?? '' );
+			$quiz->pool_enabled             = ! empty( $data['pool_enabled'] );
+			$quiz->max_questions            = isset( $data['max_questions'] ) && '' !== $data['max_questions'] && null !== $data['max_questions'] ? absint( $data['max_questions'] ) : null;
+			$quiz->enable_sr                = ! empty( $data['enable_sr'] );
+			$quiz->is_review_quiz           = ! empty( $data['is_review_quiz'] );
+			$quiz->ma_scoring_mode          = $ma_scoring_mode;
+			$quiz->max_answers_per_question = $max_answers_per_question;
+
+			// Apply display_settings via the model setter using the
+			// pre-validated payload from sanitize_display_settings() above.
+			if ( null !== $display_settings ) {
+				$quiz->set_display_settings( $display_settings );
+			}
 
 			$result = $quiz->save();
 
@@ -1684,7 +2372,13 @@ class PressPrimer_Quiz_REST_Controller {
 
 			$wpdb->query( 'COMMIT' );
 
-			return new WP_REST_Response( [ 'id' => $quiz->id ], 200 );
+			return new WP_REST_Response(
+				array(
+					'id'       => $quiz->id,
+					'warnings' => $this->compute_max_answers_warnings( $quiz ),
+				),
+				200
+			);
 
 		} catch ( Exception $e ) {
 			$wpdb->query( 'ROLLBACK' );
@@ -2015,6 +2709,15 @@ class PressPrimer_Quiz_REST_Controller {
 	public function get_settings( $request ) {
 		$settings = get_option( PressPrimer_Quiz_Admin_Settings::OPTION_NAME, [] );
 
+		// Site-wide default MA scoring is stored as its own option (not in the
+		// bundle) so the scoring service can resolve it without touching the
+		// settings array. Expose it under the same response shape for the
+		// React settings UI.
+		$settings['default_ma_scoring'] = get_option(
+			'pressprimer_quiz_default_ma_scoring',
+			'right_minus_wrong'
+		);
+
 		return new WP_REST_Response(
 			[
 				'success'  => true,
@@ -2210,6 +2913,30 @@ class PressPrimer_Quiz_REST_Controller {
 			$sanitized['appearance_condensed_max_width'] = max( 400, min( 1200, $value ) );
 		}
 
+		// Site-wide default MA scoring is stored as a separate WordPress option
+		// rather than inside the settings bundle, so the scoring service can
+		// resolve it cheaply via get_option(). Validate the whitelist here and
+		// silently keep the existing value when an unknown mode is submitted.
+		// When the value actually changes, the change is tracked separately
+		// (in $extra_changes below) and merged into the settings_updated hook
+		// payload so audit-log consumers see it like any other setting.
+		$extra_changes = array();
+		if ( isset( $data['default_ma_scoring'] ) ) {
+			$allowed_ma_modes = array( 'right_minus_wrong', 'proportional', 'partial_no_wrong', 'all_or_nothing' );
+			$submitted_mode   = is_string( $data['default_ma_scoring'] ) ? $data['default_ma_scoring'] : '';
+			if ( in_array( $submitted_mode, $allowed_ma_modes, true ) ) {
+				$old_ma_default = get_option( 'pressprimer_quiz_default_ma_scoring', 'right_minus_wrong' );
+				if ( $old_ma_default !== $submitted_mode ) {
+					update_option( 'pressprimer_quiz_default_ma_scoring', $submitted_mode );
+					$extra_changes[] = array(
+						'field'  => 'default_ma_scoring',
+						'before' => $old_ma_default,
+						'after'  => $submitted_mode,
+					);
+				}
+			}
+		}
+
 		/**
 		 * Filter the sanitized settings before saving.
 		 *
@@ -2258,6 +2985,13 @@ class PressPrimer_Quiz_REST_Controller {
 					'after'  => $new_value,
 				);
 			}
+		}
+
+		// Append any standalone option changes (e.g., default_ma_scoring,
+		// which is stored outside the settings bundle but should still surface
+		// in the settings_updated payload for audit-log consumers).
+		if ( ! empty( $extra_changes ) ) {
+			$actual_changes = array_merge( $actual_changes, $extra_changes );
 		}
 
 		// Only fire the hook if something actually changed.

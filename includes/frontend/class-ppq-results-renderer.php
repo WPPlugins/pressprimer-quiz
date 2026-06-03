@@ -97,12 +97,19 @@ class PressPrimer_Quiz_Results_Renderer {
 	 *
 	 * @since 1.0.0
 	 * @since 2.1.0 Added display options parameter.
+	 * @since 2.3.0 Second parameter is now a sparse map of instance overrides
+	 *              (block/shortcode attributes that were explicitly set). The
+	 *              final display map resolves through the quiz model so LMS
+	 *              embeds inherit the quiz's display_settings_json defaults
+	 *              with one resolution path.
 	 *
-	 * @param PressPrimer_Quiz_Attempt $attempt Attempt object.
-	 * @param array                    $display Display options for controlling element visibility.
+	 * @param PressPrimer_Quiz_Attempt $attempt            Attempt object.
+	 * @param array                    $instance_overrides Sparse map of display keys explicitly set
+	 *                                                      by the block or shortcode. Absent keys
+	 *                                                      fall through to quiz default, then hard default.
 	 * @return string HTML output.
 	 */
-	public function render_results( $attempt, $display = [] ) {
+	public function render_results( $attempt, $instance_overrides = [] ) {
 		if ( ! $attempt || 'submitted' !== $attempt->status ) {
 			return '<div class="ppq-error">' . esc_html__( 'Results not available.', 'pressprimer-quiz' ) . '</div>';
 		}
@@ -113,8 +120,10 @@ class PressPrimer_Quiz_Results_Renderer {
 			return '<div class="ppq-error">' . esc_html__( 'Quiz not found.', 'pressprimer-quiz' ) . '</div>';
 		}
 
-		// Merge display options with defaults and apply conflict rules.
-		$display       = wp_parse_args( $display, $this->get_default_results_display_options() );
+		// Resolve display options through the three-tier precedence on the
+		// quiz model: instance override > display_settings_json > hard default.
+		// Then apply conflict rules that depend on the actual attempt/quiz state.
+		$display       = $quiz->resolve_all_display_options( $instance_overrides );
 		$display       = $this->apply_conflict_rules( $display, $quiz, $attempt );
 		$this->display = $display;
 
@@ -330,7 +339,42 @@ class PressPrimer_Quiz_Results_Renderer {
 			<?php if ( $this->display['show_score'] ) : ?>
 			<div class="ppq-score-display">
 				<div class="ppq-score-percentage">
-					<?php echo esc_html( round( (float) $attempt->score_percent, 1 ) ); ?>%
+					<?php
+					$score_default = esc_html( round( (float) $attempt->score_percent, 1 ) ) . '%';
+
+					/**
+					 * Filters the score string displayed on the results page.
+					 *
+					 * Default value is the rounded percentage followed by a `%`
+					 * symbol (already escaped). Themes and addons can return
+					 * any HTML — common uses include hiding the percent symbol,
+					 * switching to a custom label (e.g., "12.5 star points"),
+					 * or rendering the absolute score instead. The returned
+					 * value is passed through `wp_kses_post()` before output,
+					 * so safe HTML is preserved and scripts/styles are stripped.
+					 *
+					 * Callbacks merging user input into the returned string
+					 * must escape that input themselves; the default value is
+					 * escape-safe.
+					 *
+					 * @since 2.3.0
+					 *
+					 * @param string                       $score_html Default escaped score string (e.g., "12.5%").
+					 * @param PressPrimer_Quiz_Attempt     $attempt    Attempt object.
+					 * @param PressPrimer_Quiz_Quiz        $quiz       Quiz object.
+					 * @param array                        $results    Calculated results data, including score_percent,
+					 *                                                 correct_count, and total_count.
+					 */
+					$score_display = apply_filters(
+						'pressprimer_quiz_results_score_html',
+						$score_default,
+						$attempt,
+						$quiz,
+						$results
+					);
+
+					echo wp_kses_post( $score_display );
+					?>
 				</div>
 				<div class="ppq-score-details">
 					<?php
@@ -767,15 +811,25 @@ class PressPrimer_Quiz_Results_Renderer {
 	 *
 	 * @since 1.0.0
 	 * @since 2.1.0 Added display options parameter.
+	 * @since 2.3.0 Second parameter is now a sparse map of instance overrides.
+	 *              Display resolution is reused from a prior render_results()
+	 *              call on the same instance; if absent, the quiz's resolver
+	 *              is consulted.
 	 *
-	 * @param PressPrimer_Quiz_Attempt $attempt Attempt object.
-	 * @param array                    $display Display options for controlling element visibility.
+	 * @param PressPrimer_Quiz_Attempt $attempt            Attempt object.
+	 * @param array                    $instance_overrides Sparse map of display keys explicitly set
+	 *                                                      by the block or shortcode.
 	 * @return string HTML output.
 	 */
-	public function render_question_review( $attempt, $display = [] ) {
-		// Merge with defaults if not already set from render_results.
+	public function render_question_review( $attempt, $instance_overrides = [] ) {
+		// Resolve display options if not already set from a prior render_results() call.
 		if ( empty( $this->display ) ) {
-			$this->display = wp_parse_args( $display, $this->get_default_results_display_options() );
+			$quiz = $attempt ? $attempt->get_quiz() : null;
+			if ( $quiz ) {
+				$this->display = $quiz->resolve_all_display_options( $instance_overrides );
+			} else {
+				$this->display = wp_parse_args( $instance_overrides, $this->get_default_results_display_options() );
+			}
 		}
 
 		// Check if question review should be displayed.
@@ -862,7 +916,7 @@ class PressPrimer_Quiz_Results_Renderer {
 			return;
 		}
 
-		$answers          = $revision->get_answers();
+		$answers          = $this->resolve_displayed_answers( $revision->get_answers(), $item );
 		$selected_answers = $item->get_selected_answers();
 
 		// Determine status
@@ -1086,6 +1140,61 @@ class PressPrimer_Quiz_Results_Renderer {
 			</div>
 		</div>
 		<?php
+	}
+
+	/**
+	 * Resolve the answers actually shown to the student for this attempt item.
+	 *
+	 * When a quiz uses random distractor selection (free 2.3
+	 * `max_answers_per_question`), the attempt item's `answer_order_json`
+	 * stores the indices and order of the answers actually displayed during
+	 * the attempt. Reviewing the full revision set on the results page would
+	 * surface answers the student never saw, which is confusing and
+	 * pedagogically wrong (the score is subset-aware; the review should be
+	 * too). The student also expects to see the answers in the same order
+	 * they were presented during the attempt.
+	 *
+	 * When `answer_order_json` is empty, NULL, or malformed, this falls back
+	 * to the full answer set so pre-2.3 attempts and attempts on uncapped
+	 * quizzes render exactly as before.
+	 *
+	 * The original answer index is preserved as the array key so downstream
+	 * callers (selected-answer matching by index, is_correct lookups, per-
+	 * answer feedback) keep working without modification.
+	 *
+	 * @since 2.3.0
+	 *
+	 * @param array                         $all_answers Full answer set from the revision.
+	 * @param PressPrimer_Quiz_Attempt_Item $item        Attempt item.
+	 * @return array Subset of $all_answers preserving the shown order; keys
+	 *               are the original revision indices.
+	 */
+	private function resolve_displayed_answers( $all_answers, $item ) {
+		if ( empty( $item->answer_order_json ) ) {
+			return $all_answers;
+		}
+
+		$shown_indices = json_decode( $item->answer_order_json, true );
+		if ( ! is_array( $shown_indices ) || empty( $shown_indices ) ) {
+			return $all_answers;
+		}
+
+		$displayed = array();
+		foreach ( $shown_indices as $shown_index ) {
+			$shown_index = (int) $shown_index;
+			if ( isset( $all_answers[ $shown_index ] ) ) {
+				$displayed[ $shown_index ] = $all_answers[ $shown_index ];
+			}
+		}
+
+		// Defensive fallback: if the decode yielded zero usable matches
+		// (e.g., stored against a different revision), show the full set so
+		// the student sees something rather than nothing.
+		if ( empty( $displayed ) ) {
+			return $all_answers;
+		}
+
+		return $displayed;
 	}
 
 	/**
