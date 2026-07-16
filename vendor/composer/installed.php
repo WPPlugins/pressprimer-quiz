@@ -1,9 +1,9 @@
 <?php return array(
     'root' => array(
         'name' => 'pressprimer/quiz',
-        'pretty_version' => 'v3.0.1',
-        'version' => '3.0.1.0',
-        'reference' => 'f1e1bd92fbced780d045c753713ea6f3d577ea6d',
+        'pretty_version' => 'v3.0.2',
+        'version' => '3.0.2.0',
+        'reference' => 'abbeb5f63daf013e5db2aa003d5d6d6c63ae0ab0',
         'type' => 'wordpress-plugin',
         'install_path' => __DIR__ . '/../../',
         'aliases' => array(),
@@ -11,9 +11,9 @@
     ),
     'versions' => array(
         'pressprimer/quiz' => array(
-            'pretty_version' => 'v3.0.1',
-            'version' => '3.0.1.0',
-            'reference' => 'f1e1bd92fbced780d045c753713ea6f3d577ea6d',
+            'pretty_version' => 'v3.0.2',
+            'version' => '3.0.2.0',
+            'reference' => 'abbeb5f63daf013e5db2aa003d5d6d6c63ae0ab0',
             'type' => 'wordpress-plugin',
             'install_path' => __DIR__ . '/../../',
             'aliases' => array(),
