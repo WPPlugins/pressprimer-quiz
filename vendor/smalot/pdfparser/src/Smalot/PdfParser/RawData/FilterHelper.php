@@ -69,13 +69,13 @@ class FilterHelper
                 return $this->decodeFilterASCII85Decode($data);
 
             case 'LZWDecode':
-                return $this->decodeFilterLZWDecode($data, $decodeMemoryLimit);
+                return $this->decodeFilterLZWDecode($data);
 
             case 'FlateDecode':
                 return $this->decodeFilterFlateDecode($data, $decodeMemoryLimit);
 
             case 'RunLengthDecode':
-                return $this->decodeFilterRunLengthDecode($data, $decodeMemoryLimit);
+                return $this->decodeFilterRunLengthDecode($data);
 
             case 'CCITTFaxDecode':
                 throw new NotImplementedException('Decode CCITTFaxDecode not implemented yet.');
@@ -261,8 +261,6 @@ class FilterHelper
      * @return string data string
      *
      * @throws \Exception
-     *
-     * @see https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/PDF32000_2008.pdf#page=33 ISO 32000-1:2008, 7.4.4 (LZWDecode and FlateDecode filters)
      */
     protected function decodeFilterFlateDecode(string $data, int $decodeMemoryLimit): ?string
     {
@@ -302,16 +300,11 @@ class FilterHelper
      *
      * Decompresses data encoded using the LZW (Lempel-Ziv-Welch) adaptive compression method, reproducing the original text or binary data.
      *
-     * @param string $data              Data to decode
-     * @param int    $decodeMemoryLimit Maximum decoded size in bytes; 0 for no limit
+     * @param string $data Data to decode
      *
      * @return string Data string
-     *
-     * @throws \Exception
-     *
-     * @see https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/PDF32000_2008.pdf#page=33 ISO 32000-1:2008, 7.4.4 (LZWDecode and FlateDecode filters)
      */
-    protected function decodeFilterLZWDecode(string $data, int $decodeMemoryLimit = 0): string
+    protected function decodeFilterLZWDecode(string $data): string
     {
         // initialize string to return
         $decoded = '';
@@ -381,12 +374,6 @@ class FilterHelper
                     $bitlen = 10;
                 }
             }
-
-            // Bound the decompressed size, like decodeFilterFlateDecode() does, so
-            // a small stream cannot expand without limit.
-            if (0 < $decodeMemoryLimit && \strlen($decoded) > $decodeMemoryLimit) {
-                throw new \Exception('decodeFilterLZWDecode: decode memory limit exceeded');
-            }
         }
 
         return $decoded;
@@ -397,16 +384,9 @@ class FilterHelper
      *
      * Decompresses data encoded using a byte-oriented run-length encoding algorithm.
      *
-     * @param string $data              Data to decode
-     * @param int    $decodeMemoryLimit Maximum decoded size in bytes; 0 for no limit
-     *
-     * @return string Data string
-     *
-     * @throws \Exception
-     *
-     * @see https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/PDF32000_2008.pdf#page=37 ISO 32000-1:2008, 7.4.5 (RunLengthDecode filter)
+     * @param string $data Data to decode
      */
-    protected function decodeFilterRunLengthDecode(string $data, int $decodeMemoryLimit = 0): string
+    protected function decodeFilterRunLengthDecode(string $data): string
     {
         // initialize string to return
         $decoded = '';
@@ -431,12 +411,6 @@ class FilterHelper
                 $decoded .= str_repeat($data[$i + 1], 257 - $byte);
                 // move to next block
                 $i += 2;
-            }
-
-            // Bound the decompressed size, like decodeFilterFlateDecode() does, so
-            // a small stream cannot expand without limit.
-            if (0 < $decodeMemoryLimit && \strlen($decoded) > $decodeMemoryLimit) {
-                throw new \Exception('decodeFilterRunLengthDecode: decode memory limit exceeded');
             }
         }
 
